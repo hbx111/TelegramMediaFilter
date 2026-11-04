@@ -372,7 +372,7 @@ public class AppGlobalConfig {
     public final ConfigTime stealthModeFuture = ConfigTime.builder().name("stories_stealth_future_period").storageKey("storiesStealthFuturePeriodSec").unit(TimeUnit.SECONDS).defaultValue(25 * 60).build(registry);
     public final ConfigTime stealthModePast = ConfigTime.builder().name("stories_stealth_past_period").storageKey("storiesStealthPastPeriodSec").unit(TimeUnit.SECONDS).defaultValue(5 * 60).build(registry);
     public final ConfigTime stealthModeCooldown = ConfigTime.builder().name("stories_stealth_cooldown_period").storageKey("storiesStealthCooldownPeriodSec").unit(TimeUnit.SECONDS).defaultValue(60 * 60).build(registry);
-    public final ConfigInt largeQueueMaxActiveOperations = ConfigInt.builder().name("large_queue_max_active_operations_count").storageKey("largeQueueMaxActiveOperations").defaultValue(2).build(registry);
+    public final ConfigInt largeQueueMaxActiveOperations = ConfigInt.builder().name("large_queue_max_active_operations_count").storageKey("largeQueueMaxActiveOperations").defaultValue(4).build(registry); // fork: 并发提速默认 4
     public final ConfigInt smallQueueMaxActiveOperations = ConfigInt.builder().name("small_queue_max_active_operations_count").storageKey("smallQueueMaxActiveOperations").defaultValue(5).build(registry);
 
     public final ConfigInt publicLinksLimitDefault = ConfigInt.builder().name("channels_public_limit_default").defaultValue(10).build(registry);

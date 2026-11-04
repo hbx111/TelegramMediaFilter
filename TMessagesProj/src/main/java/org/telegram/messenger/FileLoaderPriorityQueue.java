@@ -91,7 +91,7 @@ public class FileLoaderPriorityQueue {
         int activeCount = 0;
         int lastPriority = 0;
         boolean pauseAllNextOperations = false;
-        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).config.largeQueueMaxActiveOperations.get() : MessagesController.getInstance(currentAccount).config.smallQueueMaxActiveOperations.get();
+        int max = type == TYPE_LARGE ? Math.max(4, MessagesController.getInstance(currentAccount).config.largeQueueMaxActiveOperations.get()) : MessagesController.getInstance(currentAccount).config.smallQueueMaxActiveOperations.get(); // fork: 大文件队列至少 4 并发
         tmpListOperations.clear();
         // Until the visible story can be shown, other large downloads wait, as they would share its bandwidth.
         FileLoadOperation visibleStory = null;
