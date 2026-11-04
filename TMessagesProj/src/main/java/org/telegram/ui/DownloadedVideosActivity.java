@@ -111,7 +111,7 @@ public class DownloadedVideosActivity extends BaseFragment implements Notificati
 
         FrameLayout content = new FrameLayout(context);
         content.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
-        mediaLayout = new CachedMediaLayout(context, this) {
+        mediaLayout = new CachedMediaLayout(context, this, null) {
             @Override
             protected void showActionMode(boolean show) {
                 if (show) {
