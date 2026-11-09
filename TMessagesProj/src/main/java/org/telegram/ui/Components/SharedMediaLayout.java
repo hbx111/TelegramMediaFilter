@@ -2091,13 +2091,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             optionsSearchImageView.setVisibility(GONE);
             actionBar.addView(optionsSearchImageView, LayoutHelper.createFrame(48, 56, Gravity.RIGHT | Gravity.BOTTOM));
         }
-        // the options of the tabs: built once for the bubble of a simple header's pill and for the popup of the old one
-        final OnClickListener optionsClickListener = view -> {
-            final int tab = getClosestTab();
-            final ItemOptions options = ItemOptions.makeOptions(profileActivity, view);
-            options.setDismissWithButtons(false);
-            if (!fillOptions(tab, popupOptions(options))) {
-                return;
+
             }
             if (tab == TAB_BOT_PREVIEWS || tab == TAB_SAVED_DIALOGS) {
                 options.translate(0, -dp(52));
@@ -2153,7 +2147,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                 gotoItem = createActionModeItem(context, gotochat, R.drawable.msg_message, getString(R.string.AccDescrGoToMessage));
                 forwardItem = createActionModeItem(context, forward, R.drawable.msg_forward, getString(R.string.Forward));
 
-                pikpakItem = createActionModeItem(context, pikpak, R.drawable.msg_sendfile, "PikPak");
+                pikpakItem = createActionModeItem(context, pikpak, R.drawable.msg_send, "转发到 PikPak");
+
 
             }
 
@@ -3534,7 +3529,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     if (mediaPage.listView.getAdapter() == savedMessagesSearchAdapter) {
                         return false;
                     }
-                    if (startChannelMediaRangeSelection(mediaPage, view, position)) {
+                    if (startMediaRangeSelection(mediaPage, view, position)) {
                         return true;
                     }
                     if (isActionModeShowed && mediaPage.selectedType != TAB_SAVED_DIALOGS) {
@@ -3588,7 +3583,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
 
                 @Override
                 public void onMove(float dx, float dy) {
-                    if (mediaPage.selectedType == TAB_PHOTOVIDEO && isChannelMediaRangeSelectionEnabled()) {
+                    if (mediaPage.selectedType == TAB_PHOTOVIDEO && isMediaRangeSelectionEnabled()) {
                         return;
                     }
                     if (profileActivity != null && AndroidUtilities.displaySize.x > AndroidUtilities.displaySize.y) {
@@ -3598,7 +3593,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
 
                 @Override
                 public void onLongClickRelease() {
-                    if (mediaPage.selectedType == TAB_PHOTOVIDEO && isChannelMediaRangeSelectionEnabled()) {
+                    if (mediaPage.selectedType == TAB_PHOTOVIDEO && isMediaRangeSelectionEnabled()) {
                         return;
                     }
                     if (profileActivity != null && AndroidUtilities.displaySize.x > AndroidUtilities.displaySize.y) {
@@ -7912,11 +7907,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         }
     }
 
-    private boolean isChannelMediaRangeSelectionEnabled() {
-        if (profileActivity == null || !DialogObject.isChatDialog(dialog_id)) {
-            return false;
-        }
-        return ChatObject.isChannel(profileActivity.getMessagesController().getChat(-dialog_id));
+    private boolean isMediaRangeSelectionEnabled() {
+        return profileActivity != null && dialog_id != 0;
     }
 
     private MessageObject getPhotoVideoMessage(int position) {
@@ -7964,7 +7956,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
 
                 @Override
                 public boolean isIndexSelectable(int index) {
-                    return isChannelMediaRangeSelectionEnabled() && getPhotoVideoMessage(index) != null;
+                    return isMediaRangeSelectionEnabled() && getPhotoVideoMessage(index) != null;
                 }
 
                 @Override
@@ -7990,8 +7982,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         return mediaItemRangeSelector;
     }
 
-    private boolean startChannelMediaRangeSelection(MediaPage mediaPage, View view, int position) {
-        if (!isChannelMediaRangeSelectionEnabled() || photoVideoChangeColumnsAnimation || mediaPage.selectedType != TAB_PHOTOVIDEO || mediaPage.listView.getAdapter() != photoVideoAdapter || !(view instanceof SharedPhotoVideoCell2)) {
+    private boolean startMediaRangeSelection(MediaPage mediaPage, View view, int position) {
+        if (!isMediaRangeSelectionEnabled() || photoVideoChangeColumnsAnimation || mediaPage.selectedType != TAB_PHOTOVIDEO || mediaPage.listView.getAdapter() != photoVideoAdapter || !(view instanceof SharedPhotoVideoCell2)) {
             return false;
         }
         MessageObject messageObject = getPhotoVideoMessage(position);
@@ -8215,7 +8207,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     cantDeleteMessagesCount--;
                 }
             } else {
-                if (selectedFiles[0].size() + selectedFiles[1].size() >= 100 && !(selectedMode == TAB_PHOTOVIDEO && isChannelMediaRangeSelectionEnabled())) {
+                if (selectedFiles[0].size() + selectedFiles[1].size() >= 100 && !(selectedMode == TAB_PHOTOVIDEO && isMediaRangeSelectionEnabled())) {
                     return;
                 }
                 selectedFiles[loadIndex].put(message.getId(), message);
