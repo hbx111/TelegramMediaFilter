@@ -2091,7 +2091,13 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             optionsSearchImageView.setVisibility(GONE);
             actionBar.addView(optionsSearchImageView, LayoutHelper.createFrame(48, 56, Gravity.RIGHT | Gravity.BOTTOM));
         }
-
+        // the options of the tabs: built once for the bubble of a simple header's pill and for the popup of the old one
+        final OnClickListener optionsClickListener = view -> {
+            final int tab = getClosestTab();
+            final ItemOptions options = ItemOptions.makeOptions(profileActivity, view);
+            options.setDismissWithButtons(false);
+            if (!fillOptions(tab, popupOptions(options))) {
+                return;
             }
             if (tab == TAB_BOT_PREVIEWS || tab == TAB_SAVED_DIALOGS) {
                 options.translate(0, -dp(52));

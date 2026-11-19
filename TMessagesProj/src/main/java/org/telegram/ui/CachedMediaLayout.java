@@ -211,7 +211,6 @@ public class CachedMediaLayout extends FrameLayout implements Theme.Colorable, N
                         return super.dispatchTouchEvent(ev);
                     }
                 };
-                RecyclerListView recyclerListView = new RecyclerListView(context);
                 if (glassEngine != null) {
                     glassEngine.addScrolledView(recyclerListView);
                 }
@@ -530,6 +529,7 @@ public class CachedMediaLayout extends FrameLayout implements Theme.Colorable, N
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         getViewTreeObserver().removeOnPreDrawListener(onPreDrawListener);
+    }
 
     public void setMediaZoomEnabled(boolean enabled) {
         mediaZoomEnabled = enabled;
