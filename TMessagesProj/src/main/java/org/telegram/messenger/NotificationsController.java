@@ -1433,6 +1433,10 @@ public class NotificationsController extends BaseController implements Notificat
     }
 
     private void appendMessage(MessageObject messageObject) {
+        // fork: 命中关键词的消息不进入推送队列（未读数仍按服务端计算）
+        if (com.hebo.tmf.filter.KeywordFilterRuntime.get().shouldSuppressNotification(messageObject)) {
+            return;
+        }
         for (int i = 0; i < pushMessages.size(); i++) {
             if (
                 pushMessages.get(i).getId() == messageObject.getId() &&

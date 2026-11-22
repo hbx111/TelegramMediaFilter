@@ -93,6 +93,10 @@ import org.telegram.ui.Cells.TextCell;
 import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Cells.TextInfoPrivacyCell;
 import org.telegram.ui.Cells.TextSettingsCell;
+
+import com.hebo.tmf.config.TmfConfig;
+import com.hebo.tmf.filter.KeywordFilterRuntime;
+import com.hebo.tmf.ui.KeywordFilterActivity;
 import org.telegram.ui.Cells.ThemePreviewMessagesCell;
 import org.telegram.ui.Cells.ThemeTypeCell;
 import org.telegram.ui.Cells.ThemesHorizontalListCell;
@@ -161,6 +165,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
     private int settingsRow;
     private int directShareRow;
     private int independentTranslateRow;
+    private int keywordFilterRow;
     @Keep
     private int sensitiveContentRow;
     private int raiseToSpeakRow;
@@ -696,6 +701,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
         settingsRow = -1;
         directShareRow = -1;
         independentTranslateRow = -1;
+        keywordFilterRow = -1;
         sensitiveContentRow = -1;
         enableAnimationsRow = -1;
         raiseToSpeakRow = -1;
@@ -812,6 +818,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
 
             otherHeaderRow = rowCount++;
             independentTranslateRow = rowCount++;
+            keywordFilterRow = rowCount++;
             directShareRow = rowCount++;
             TL_account.contentSettings contentSettings = getMessagesController().getContentSettings();
             if (contentSettings != null && contentSettings.sensitive_can_change) {
@@ -1441,6 +1448,8 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(enabled);
                 }
+            } else if (position == keywordFilterRow) {
+                presentFragment(new KeywordFilterActivity());
             } else if (position == sensitiveContentRow) {
                 if (!getMessagesController().showSensitiveContent()) {
                     Runnable set = () -> {
@@ -2641,6 +2650,11 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                     } else if (position == bluetoothScoRow) {
                         cell.setTextAndValue(getString(R.string.MicrophoneForVoiceMessages), getString(SharedConfig.recordViaSco ? R.string.MicrophoneForVoiceMessagesSco : R.string.MicrophoneForVoiceMessagesBuiltIn), updateRecordViaSco, false);
                         updateRecordViaSco = false;
+                    } else if (position == keywordFilterRow) {
+                        final String value = TmfConfig.keywordFilterEnabled()
+                                ? KeywordFilterRuntime.get().describeRules()
+                                : "已关闭";
+                        cell.setTextAndValue("关键词过滤", value, false);
                     }
                     break;
                 }
@@ -2865,7 +2879,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
             if (position == scheduleFromRow || position == distanceRow ||
                     position == scheduleToRow || position == scheduleUpdateLocationRow ||
                     position == contactsReimportRow || position == contactsSortRow ||
-                    position == bluetoothScoRow || position == searchEngineRow) {
+                    position == bluetoothScoRow || position == searchEngineRow || position == keywordFilterRow) {
                 return TYPE_TEXT_SETTING;
             } else if (position == automaticBrightnessInfoRow || position == scheduleLocationInfoRow || position == swipeGestureInfoRow || position == stickersInfoRow || position == liteModeInfoRow) {
                 return TYPE_TEXT_INFO_PRIVACY;

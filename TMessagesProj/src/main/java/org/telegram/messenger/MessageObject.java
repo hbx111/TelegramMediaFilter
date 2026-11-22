@@ -6363,6 +6363,9 @@ public class MessageObject {
             messageText = "";
         }
 
+        // fork: 关键词过滤。只替换渲染用的 messageText，messageOwner.message 保持原文。
+        messageText = com.hebo.tmf.filter.KeywordFilterRuntime.get().maskIfNeeded(this, messageText);
+
         isEmbedVideoCached = null;
         cachedStartsTimestamp = null;
         cachedSavedTimestamp = null;
@@ -7978,6 +7981,9 @@ public class MessageObject {
                 removeLinks(caption);
             }
         }
+
+        // fork: 关键词过滤（媒体说明文字）
+        caption = com.hebo.tmf.filter.KeywordFilterRuntime.get().maskIfNeeded(this, caption);
     }
 
     public static void addUrlsByPattern(boolean isOut, CharSequence charSequence, boolean botCommands, int patternType, int duration, boolean check) {
