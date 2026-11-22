@@ -20,6 +20,8 @@ import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.hebo.tmf.download.DownloadTaskInfo;
+
 import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.DownloadController;
@@ -494,7 +496,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
             return null;
         }
         DownloadController controller = DownloadController.getInstance(currentAccount);
-        DownloadController.DownloadTaskInfo info = controller.getDownloadTaskInfo(messageObject);
+        DownloadTaskInfo info = controller.getDownloadTaskInfo(messageObject);
         if (selectedDownloadTab == TAB_FAILED) {
             int reason = info == null ? 0 : info.failureReason;
             if (reason == -1) {
@@ -517,7 +519,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
             progressText = AndroidUtilities.formatFileSize(totalBytes);
         }
 
-        if (info.state == DownloadController.DOWNLOAD_STATE_PAUSED) {
+        if (info.state == DownloadTaskInfo.STATE_PAUSED) {
             return progressText + " \u00b7 \u5df2\u6682\u505c";
         }
         if (!FileLoader.getInstance(currentAccount).isLoadingFile(messageObject.getFileName())) {

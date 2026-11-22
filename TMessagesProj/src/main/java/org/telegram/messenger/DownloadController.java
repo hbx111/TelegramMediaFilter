@@ -20,16 +20,16 @@ import android.util.SparseArray;
 
 import androidx.collection.LongSparseArray;
 
-import org.telegram.SQLite.SQLiteCursor;
+import com.hebo.tmf.download.DownloadQueue;
+import com.hebo.tmf.download.DownloadTaskInfo;
+
 import org.telegram.SQLite.SQLitePreparedStatement;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.ui.Components.Bulletin;
-import org.telegram.ui.LaunchActivity;
 
-import java.io.File;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -80,45 +80,14 @@ public class DownloadController extends BaseController implements NotificationCe
 
     private LongSparseArray<Long> typingTimes = new LongSparseArray<>();
 
-    public static final int DOWNLOAD_STATE_DOWNLOADING = 0;
-    public static final int DOWNLOAD_STATE_COMPLETED = 1;
-    public static final int DOWNLOAD_STATE_PAUSED = 2;
-    /**
-     * 已完成的下载记录是“用户资产”，不能像播放器缓存一样只保留最近 100 条。
-     * 这里保留 1000 条，既覆盖长期下载历史，也避免无限增长拖慢启动。
-     */
-    private static final int MAX_COMPLETED_DOWNLOAD_RECORDS = 1000;
-    private static final int DOWNLOAD_STATE_FAILED = 10;
-    private static final int DOWNLOAD_STATE_FAILED_STORAGE = 11;
-    private static final int DOWNLOAD_STATE_FAILED_RETRY_LIMIT = 12;
+    // fork: 队列状态机、任务表、测速与持久化都在 com.hebo.tmf.download。
+    // 这里只保留上游本来就有的三个列表（改为引用同一个实例，UI 侧语义不变）和几行委托。
+    private final DownloadQueue downloadQueue = DownloadQueue.getInstance(currentAccount); // fork:
 
-    public final ArrayList<MessageObject> downloadingFiles = new ArrayList<>();
-    public final ArrayList<MessageObject> recentDownloadingFiles = new ArrayList<>();
-    public final ArrayList<MessageObject> failedDownloadingFiles = new ArrayList<>();
+    public final ArrayList<MessageObject> downloadingFiles = downloadQueue.downloadingFiles;
+    public final ArrayList<MessageObject> recentDownloadingFiles = downloadQueue.recentDownloadingFiles;
+    public final ArrayList<MessageObject> failedDownloadingFiles = downloadQueue.failedDownloadingFiles;
     public final SparseArray<MessageObject> unviewedDownloads = new SparseArray<>();
-
-    private final HashMap<String, DownloadTaskInfo> downloadTaskInfos = new HashMap<>();
-
-    public static class DownloadTaskInfo {
-        public int state;
-        public int failureReason;
-        public long downloadedBytes;
-        public long totalBytes;
-        public long bytesPerSecond;
-        public long estimatedSeconds;
-        public long lastProgressTime;
-
-        private long lastSampleBytes;
-        private long lastSampleTime;
-
-        private void resetTransferSample() {
-            bytesPerSecond = 0;
-            estimatedSeconds = 0;
-            lastProgressTime = 0;
-            lastSampleBytes = 0;
-            lastSampleTime = 0;
-        }
-    }
 
     public static class Preset {
         public int[] mask = new int[4];
@@ -1390,11 +1359,11 @@ public class DownloadController extends BaseController implements NotificationCe
         } else if (id == NotificationCenter.fileLoadProgressChanged) {
             listenerInProgress = true;
             String fileName = (String) args[0];
-            Long loadedSize = (Long) args[1];
-            Long totalSize = (Long) args[2];
-            updateTaskProgress(fileName, loadedSize, totalSize);
+            downloadQueue.onProgress(fileName, (Long) args[1], (Long) args[2]); // fork:
             ArrayList<WeakReference<FileDownloadProgressListener>> arrayList = loadingFileObservers.get(fileName);
             if (arrayList != null) {
+                Long loadedSize = (Long) args[1];
+                Long totalSize = (Long) args[2];
                 for (int a = 0, size = arrayList.size(); a < size; a++) {
                     WeakReference<FileDownloadProgressListener> reference = arrayList.get(a);
                     if (reference.get() != null) {
@@ -1477,184 +1446,39 @@ public class DownloadController extends BaseController implements NotificationCe
 
 
     public DownloadTaskInfo getDownloadTaskInfo(MessageObject messageObject) {
-        if (messageObject == null) {
-            return null;
-        }
-        return downloadTaskInfos.get(messageObject.getFileName());
+        return downloadQueue.getTaskInfo(messageObject);
     }
 
     public boolean isDownloadPaused(MessageObject messageObject) {
-        DownloadTaskInfo info = getDownloadTaskInfo(messageObject);
-        return info != null && info.state == DOWNLOAD_STATE_PAUSED;
+        return downloadQueue.isPaused(messageObject);
     }
 
     public void getFailedLoadingFiles(ArrayList<MessageObject> result) {
-        result.clear();
-        result.addAll(failedDownloadingFiles);
-        for (int i = 0; i < result.size(); i++) {
-            result.get(i).isDownloadingFile = true;
-        }
+        downloadQueue.getFailedFiles(result);
     }
 
     public void pauseDownload(MessageObject messageObject) {
-        if (messageObject == null || messageObject.getDocument() == null || !containsDocument(downloadingFiles, messageObject.getDocument())) {
-            return;
-        }
-        DownloadTaskInfo info = getOrCreateTaskInfo(messageObject);
-        info.state = DOWNLOAD_STATE_PAUSED;
-        info.failureReason = 0;
-        info.resetTransferSample();
-        persistDownloadState(messageObject, DOWNLOAD_STATE_PAUSED);
-        getFileLoader().cancelLoadFile(messageObject.getDocument(), false);
-        getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
+        downloadQueue.pause(messageObject);
     }
 
     public void resumeDownload(MessageObject messageObject) {
-        if (messageObject == null || messageObject.getDocument() == null) {
-            return;
-        }
-        removeDocument(failedDownloadingFiles, messageObject.getDocument());
-        removeDocument(recentDownloadingFiles, messageObject.getDocument());
-        if (!containsDocument(downloadingFiles, messageObject.getDocument())) {
-            downloadingFiles.add(0, messageObject);
-        }
-        messageObject.putInDownloadsStore = true;
-        DownloadTaskInfo info = getOrCreateTaskInfo(messageObject);
-        info.state = DOWNLOAD_STATE_DOWNLOADING;
-        info.failureReason = 0;
-        info.resetTransferSample();
-        persistDownloadState(messageObject, DOWNLOAD_STATE_DOWNLOADING);
-        getFileLoader().loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_NORMAL_UP, 0);
-        updateFilesLoadingPriority();
-        getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
+        downloadQueue.resume(messageObject);
     }
 
     public void retryDownload(MessageObject messageObject) {
-        resumeDownload(messageObject);
+        downloadQueue.retry(messageObject);
     }
 
     public void pauseAllDownloads() {
-        ArrayList<MessageObject> copy = new ArrayList<>(downloadingFiles);
-        for (int i = 0; i < copy.size(); i++) {
-            if (getFileLoader().isLoadingFile(copy.get(i).getFileName())) {
-                pauseDownload(copy.get(i));
-            }
-        }
+        downloadQueue.pauseAll();
     }
 
     public void resumeAllDownloads() {
-        ArrayList<MessageObject> copy = new ArrayList<>(downloadingFiles);
-        for (int i = 0; i < copy.size(); i++) {
-            if (!getFileLoader().isLoadingFile(copy.get(i).getFileName())) {
-                resumeDownload(copy.get(i));
-            }
-        }
+        downloadQueue.resumeAll();
     }
 
     public void retryAllFailedDownloads() {
-        ArrayList<MessageObject> copy = new ArrayList<>(failedDownloadingFiles);
-        for (int i = 0; i < copy.size(); i++) {
-            retryDownload(copy.get(i));
-        }
-    }
-
-    private DownloadTaskInfo getOrCreateTaskInfo(MessageObject messageObject) {
-        String fileName = messageObject.getFileName();
-        DownloadTaskInfo info = downloadTaskInfos.get(fileName);
-        if (info == null) {
-            info = new DownloadTaskInfo();
-            info.state = DOWNLOAD_STATE_DOWNLOADING;
-            if (messageObject.getDocument() != null) {
-                info.totalBytes = messageObject.getDocument().size;
-            }
-            downloadTaskInfos.put(fileName, info);
-        }
-        return info;
-    }
-
-    private void updateTaskProgress(String fileName, long downloadedBytes, long totalBytes) {
-        DownloadTaskInfo info = downloadTaskInfos.get(fileName);
-        if (info == null || info.state != DOWNLOAD_STATE_DOWNLOADING) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        info.downloadedBytes = downloadedBytes;
-        info.totalBytes = totalBytes;
-        info.lastProgressTime = now;
-        if (info.lastSampleTime > 0 && now - info.lastSampleTime >= 250 && downloadedBytes >= info.lastSampleBytes) {
-            long instantSpeed = (downloadedBytes - info.lastSampleBytes) * 1000L / Math.max(1L, now - info.lastSampleTime);
-            if (instantSpeed > 0) {
-                info.bytesPerSecond = info.bytesPerSecond == 0 ? instantSpeed : (info.bytesPerSecond * 3 + instantSpeed) / 4;
-                info.estimatedSeconds = totalBytes > downloadedBytes ? (totalBytes - downloadedBytes + info.bytesPerSecond - 1) / info.bytesPerSecond : 0;
-            }
-        }
-        if (info.lastSampleTime == 0 || now - info.lastSampleTime >= 250) {
-            info.lastSampleBytes = downloadedBytes;
-            info.lastSampleTime = now;
-        }
-    }
-
-    private void persistDownloadState(MessageObject messageObject, int stateValue) {
-        if (messageObject == null || messageObject.getDocument() == null) {
-            return;
-        }
-        TLRPC.Document document = messageObject.getDocument();
-        getMessagesStorage().getStorageQueue().postRunnable(() -> {
-            try {
-                SQLitePreparedStatement state = getMessagesStorage().getDatabase().executeFast("UPDATE downloading_documents SET state = ?, date = ? WHERE hash = ? AND id = ?");
-                state.bindInteger(1, stateValue);
-                state.bindLong(2, System.currentTimeMillis());
-                state.bindInteger(3, document.dc_id);
-                state.bindLong(4, document.id);
-                state.step();
-                state.dispose();
-            } catch (Exception e) {
-                FileLog.e(e);
-            }
-        });
-    }
-
-    private static boolean containsDocument(ArrayList<MessageObject> messages, TLRPC.Document document) {
-        if (document == null) {
-            return false;
-        }
-        for (int i = 0; i < messages.size(); i++) {
-            TLRPC.Document itemDocument = messages.get(i).getDocument();
-            if (itemDocument != null && itemDocument.id == document.id && itemDocument.dc_id == document.dc_id) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void removeDocument(ArrayList<MessageObject> messages, TLRPC.Document document) {
-        if (document == null) {
-            return;
-        }
-        for (int i = messages.size() - 1; i >= 0; i--) {
-            TLRPC.Document itemDocument = messages.get(i).getDocument();
-            if (itemDocument != null && itemDocument.id == document.id && itemDocument.dc_id == document.dc_id) {
-                messages.remove(i);
-            }
-        }
-    }
-
-    private static int failureStateForReason(int reason) {
-        if (reason == -1) {
-            return DOWNLOAD_STATE_FAILED_STORAGE;
-        } else if (reason == 2) {
-            return DOWNLOAD_STATE_FAILED_RETRY_LIMIT;
-        }
-        return DOWNLOAD_STATE_FAILED;
-    }
-
-    private static int failureReasonForState(int state) {
-        if (state == DOWNLOAD_STATE_FAILED_STORAGE) {
-            return -1;
-        } else if (state == DOWNLOAD_STATE_FAILED_RETRY_LIMIT) {
-            return 2;
-        }
-        return 0;
+        downloadQueue.retryAllFailed();
     }
 
     public void startDownloadFile(TLRPC.Document document, MessageObject parentObject) {
@@ -1697,11 +1521,7 @@ public class DownloadController extends BaseController implements NotificationCe
                 }
             }
             if (!contains) {
-                removeDocument(failedDownloadingFiles, parentDocument);
-                DownloadTaskInfo info = getOrCreateTaskInfo(parentObject);
-                info.state = DOWNLOAD_STATE_DOWNLOADING;
-                info.failureReason = 0;
-                info.resetTransferSample();
+                downloadQueue.onStart(parentObject); // fork:
                 downloadingFiles.add(0, parentObject);
                 getMessagesStorage().getStorageQueue().postRunnable(() -> {
                     try {
@@ -1733,8 +1553,7 @@ public class DownloadController extends BaseController implements NotificationCe
         }
         TLRPC.Document document = parentObject.getDocument();
         AndroidUtilities.runOnUIThread(() -> {
-            downloadTaskInfos.remove(parentObject.getFileName());
-            removeDocument(failedDownloadingFiles, document);
+            downloadQueue.onComplete(parentObject); // fork:
             boolean removed = false;
             for (int i = 0; i < downloadingFiles.size(); i++) {
                 if (downloadingFiles.get(i).getDocument() != null && downloadingFiles.get(i).getDocument().id == document.id) {
@@ -1761,7 +1580,7 @@ public class DownloadController extends BaseController implements NotificationCe
                     try {
                         String req = String.format(Locale.ENGLISH, "UPDATE downloading_documents SET state = 1, date = %d WHERE hash = %d AND id = %d", System.currentTimeMillis(), parentObject.getDocument().dc_id,  parentObject.getDocument().id);
                         getMessagesStorage().getDatabase().executeFast(req).stepThis().dispose();
-                        getMessagesStorage().getDatabase().executeFast("DELETE FROM downloading_documents WHERE state = 1 AND rowid NOT IN (SELECT rowid FROM downloading_documents WHERE state = 1 ORDER BY date DESC LIMIT " + MAX_COMPLETED_DOWNLOAD_RECORDS + ")").stepThis().dispose();
+                        getMessagesStorage().getDatabase().executeFast("DELETE FROM downloading_documents WHERE state = 1 AND rowid NOT IN (SELECT rowid FROM downloading_documents WHERE state = 1 ORDER BY date DESC LIMIT " + DownloadTaskInfo.MAX_COMPLETED_RECORDS + ")").stepThis().dispose();
                     } catch (Exception e) {
                         FileLog.e(e);
                     }
@@ -1773,28 +1592,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public void onDownloadFail(MessageObject parentObject, int reason) {
-        if (parentObject == null || parentObject.getDocument() == null || !parentObject.putInDownloadsStore || reason == 1) {
-            return;
-        }
-
-        AndroidUtilities.runOnUIThread(() -> {
-            TLRPC.Document parentDocument = parentObject.getDocument();
-            removeDocument(downloadingFiles, parentDocument);
-            removeDocument(recentDownloadingFiles, parentDocument);
-            if (!containsDocument(failedDownloadingFiles, parentDocument)) {
-                failedDownloadingFiles.add(0, parentObject);
-            }
-            DownloadTaskInfo info = getOrCreateTaskInfo(parentObject);
-            info.state = DOWNLOAD_STATE_FAILED;
-            info.failureReason = reason;
-            info.resetTransferSample();
-            getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
-            if (reason == -1) {
-                LaunchActivity.checkFreeDiscSpaceStatic(2);
-            }
-        });
-
-        persistDownloadState(parentObject, failureStateForReason(reason));
+        downloadQueue.onFail(parentObject, reason); // fork:
     }
 
     Runnable clearUnviewedDownloadsRunnale = new Runnable() {
@@ -1829,69 +1627,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public void loadDownloadingFiles() {
-        getMessagesStorage().getStorageQueue().postRunnable(() -> {
-            ArrayList<MessageObject> downloadingMessages = new ArrayList<>();
-            ArrayList<MessageObject> recentlyDownloadedMessages = new ArrayList<>();
-            ArrayList<MessageObject> failedMessages = new ArrayList<>();
-            HashMap<String, DownloadTaskInfo> loadedTaskInfos = new HashMap<>();
-            try {
-                getMessagesStorage().getDatabase().executeFast("DELETE FROM downloading_documents WHERE state = 1 AND rowid NOT IN (SELECT rowid FROM downloading_documents WHERE state = 1 ORDER BY date DESC LIMIT " + MAX_COMPLETED_DOWNLOAD_RECORDS + ")").stepThis().dispose();
-                SQLiteCursor cursor2 = getMessagesStorage().getDatabase().queryFinalized("SELECT data, state FROM downloading_documents ORDER BY date DESC");
-                while (cursor2.next()) {
-                    NativeByteBuffer data = cursor2.byteBufferValue(0);
-                    int state = cursor2.intValue(1);
-                    if (data != null) {
-                        TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                        if (message != null) {
-                            message.readAttachPath(data, UserConfig.getInstance(currentAccount).clientUserId);
-                            MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
-                            messageObject.putInDownloadsStore = true;
-                            if (state == DOWNLOAD_STATE_DOWNLOADING || state == DOWNLOAD_STATE_PAUSED) {
-                                downloadingMessages.add(messageObject);
-                                DownloadTaskInfo info = new DownloadTaskInfo();
-                                info.state = state;
-                                if (messageObject.getDocument() != null) {
-                                    info.totalBytes = messageObject.getDocument().size;
-                                }
-                                loadedTaskInfos.put(messageObject.getFileName(), info);
-                            } else if (state == DOWNLOAD_STATE_COMPLETED) {
-                                recentlyDownloadedMessages.add(messageObject);
-                            } else if (state >= DOWNLOAD_STATE_FAILED) {
-                                failedMessages.add(messageObject);
-                                DownloadTaskInfo info = new DownloadTaskInfo();
-                                info.state = DOWNLOAD_STATE_FAILED;
-                                info.failureReason = failureReasonForState(state);
-                                if (messageObject.getDocument() != null) {
-                                    info.totalBytes = messageObject.getDocument().size;
-                                }
-                                loadedTaskInfos.put(messageObject.getFileName(), info);
-                            }
-                        }
-                        data.reuse();
-                    }
-                }
-                cursor2.dispose();
-            } catch (Exception e) {
-                FileLog.e(e);
-            }
-
-            getFileLoader().checkMediaExistance(downloadingMessages);
-            getFileLoader().checkMediaExistance(recentlyDownloadedMessages);
-            getFileLoader().checkMediaExistance(failedMessages);
-
-            AndroidUtilities.runOnUIThread(() -> {
-                downloadingFiles.clear();
-                downloadingFiles.addAll(downloadingMessages);
-                recentDownloadingFiles.clear();
-                recentDownloadingFiles.addAll(recentlyDownloadedMessages);
-                failedDownloadingFiles.clear();
-                failedDownloadingFiles.addAll(failedMessages);
-
-                downloadTaskInfos.clear();
-                downloadTaskInfos.putAll(loadedTaskInfos);
-                getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
-            });
-        });
+        downloadQueue.loadFromStorage(); // fork:
     }
 
     public void swapLoadingPriority(MessageObject o1, MessageObject o2) {
@@ -1926,65 +1662,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public void deleteRecentFiles(ArrayList<MessageObject> messageObjects) {
-        ArrayList<MessageObject> filesToDelete = new ArrayList<>();
-        for (int i = 0; i < messageObjects.size(); i++) {
-            boolean found = false;
-            for (int j = 0; j < recentDownloadingFiles.size(); j++) {
-                if (messageObjects.get(i).getId() == recentDownloadingFiles.get(j).getId() && recentDownloadingFiles.get(j).getDialogId() == messageObjects.get(i).getDialogId()) {
-                    recentDownloadingFiles.remove(j);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                for (int j = 0; j < downloadingFiles.size(); j++) {
-                    if (messageObjects.get(i).getId() == downloadingFiles.get(j).getId() && downloadingFiles.get(j).getDialogId() == messageObjects.get(i).getDialogId()) {
-                        downloadingFiles.remove(j);
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if (!found) {
-                for (int j = 0; j < failedDownloadingFiles.size(); j++) {
-                    if (messageObjects.get(i).getId() == failedDownloadingFiles.get(j).getId() && failedDownloadingFiles.get(j).getDialogId() == messageObjects.get(i).getDialogId()) {
-                        failedDownloadingFiles.remove(j);
-                        break;
-                    }
-                }
-            }
-            MessageObject messageObject = messageObjects.get(i);
-            messageObject.putInDownloadsStore = false;
-            downloadTaskInfos.remove(messageObject.getFileName());
-            if (messageObject.getDocument() != null) {
-                FileLoader.getInstance(currentAccount).cancelLoadFile(messageObject.getDocument(), true);
-                FileLoader.getInstance(currentAccount).deletePartialDownloadFiles(messageObject.getDocument());
-                filesToDelete.add(messageObject);
-            }
-        }
-        getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
-        getMessagesStorage().getStorageQueue().postRunnable(() -> {
-            try {
-                SQLitePreparedStatement state = getMessagesStorage().getDatabase().executeFast("DELETE FROM downloading_documents WHERE hash = ? AND id = ?");
-                for (int i = 0; i < filesToDelete.size(); i++) {
-                    MessageObject messageObject = filesToDelete.get(i);
-                    state.requery();
-                    state.bindInteger(1, messageObject.getDocument().dc_id);
-                    state.bindLong(2, messageObject.getDocument().id);
-                    state.step();
-
-                    try {
-                        File file = FileLoader.getInstance(currentAccount).getPathToMessage(messageObject.messageOwner);
-                        file.delete();
-                    } catch (Exception e) {
-                        FileLog.e(e);
-                    }
-                }
-                state.dispose();
-            } catch (Exception e) {
-                FileLog.e(e);
-            }
-        });
+        downloadQueue.deleteFiles(messageObjects); // fork:
     }
 
     public boolean isDownloading(int messageId) {

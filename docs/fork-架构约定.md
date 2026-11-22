@@ -10,6 +10,10 @@ TMessagesProj/src/main/java/com/hebo/tmf/
 ├── filter/KeywordMatcher.java         # 纯逻辑：规则解析 + 匹配（不 import android.*）
 ├── filter/KeywordMasker.java          # 纯逻辑：等长打码
 ├── filter/KeywordFilterRuntime.java   # Android 接线层：配置快照 + MessageObject 判定
+├── download/DownloadTaskInfo.java     # 纯逻辑：任务状态、测速平滑、失败码互折
+├── download/DownloadTaskTracker.java  # 纯逻辑：fileName → 任务表（不 import android.*）
+├── download/DownloadStore.java        # 持久化写路径：downloading_documents 表
+├── download/DownloadQueue.java        # Android 接线层：三个列表 + FileLoader 钩子 + 入队
 └── ui/KeywordFilterActivity.java      # 设置页（BaseFragment + simpleActionBar）
 ```
 
@@ -31,6 +35,23 @@ TMessagesProj/src/main/java/com/hebo/tmf/
 
 **打码必须等长**：Telegram 在消息气泡里按 `messageOwner.entities` 的偏移给文本套样式，长度一变就可能越界崩溃。`KeywordMasker` 逐字符替换成 `•`（保留换行），长度与原文一致。
 
+## 上游触点清单（下载队列：6 行字段 + 7 行钩子 + 27 行兼容委托）
+
+阶段 2 把「持久化队列状态机」整块搬到 `com.hebo.tmf.download`，上游文件只剩钩子：
+
+| 文件 | 触点 | 行数 | 说明 |
+|---|---|---|---|
+| `DownloadController` 字段区 | 三个列表改为引用 `DownloadQueue` 的同名列表 | 5 | 列表实例同一份，`clear()/addAll()` 语义不变 |
+| `processNotification` | `downloadQueue.onProgress(...)` | 1 | 进度 / 测速 |
+| `startDownloadFile` | `downloadQueue.onStart(...)` | 1 | 入队登记 |
+| `onDownloadComplete` | `downloadQueue.onComplete(...)` | 1 | 清任务表、移出失败列表 |
+| `onDownloadFail` | `downloadQueue.onFail(...)` | 1 | 整个方法体变一行 |
+| `loadDownloadFiles` | `downloadQueue.loadFromStorage()` | 1 | 启动恢复 |
+| `deleteRecentFiles` | `downloadQueue.deleteFiles(...)` | 1 | 删记录 + 删本地文件 |
+| 兼容委托 | 9 个方法，每个方法体一行 `downloadQueue.xxx(...)` | 27 | 保持 UI 侧调用点不变 |
+
+对比阶段 2 之前：`DownloadController` 里 200 余行状态机、5 个私有辅助方法、一个嵌套类、9 个常量，全部移出。
+
 ## 新增一个 fork 功能的 checklist
 
 1. 纯逻辑先写成 `com.hebo.tmf.<feature>` 下不依赖 Android 的类；
@@ -47,11 +68,21 @@ TMessagesProj/src/main/java/com/hebo/tmf/
 | 阶段 | 内容 | 预期收益 |
 |---|---|---|
 | ✅ 已完成 | 关键词过滤按 `com.hebo.tmf.*` 落地 | 样板 + 5 个触点 |
-| 阶段 2 | `DownloadController` 的持久化队列状态机抽到 `com.hebo.tmf.download` | 上游只留 `queueForDownload` 委托 |
+| ✅ 已完成（2026-11-22） | 下载队列状态机抽到 `com.hebo.tmf.download` | `DownloadController` 净减 352 行，只剩 12 行钩子 + 27 行兼容委托 |
 | 阶段 3 | 媒体筛选（时长 / 缩略图开关）抽到 `com.hebo.tmf.media` | `SharedMediaLayout` 触点从 ~7 处降到 2 处 |
 | 阶段 4 | `SharedConfig` 里 fork 加的开关并入 `TmfConfig` | 上游文件不再被配置污染 |
 
 目标：把上游冲突文件从 22 个压到 ≤ 6 个。
+
+## 下载队列的行为约定
+
+- 列表：`downloadingFiles`（含暂停项，队首优先）/ `recentDownloadingFiles` / `failedDownloadingFiles`，三个都来自 `DownloadQueue`，`DownloadController` 里的同名字段是同一实例。
+- 状态：0 下载中、1 完成、2 暂停、10 网络失败、11 存储失败、12 重试上限。上游只认 0/1，旧版本读到 2/10/11/12 会忽略该行，降级安全。
+- 失败判定：`reason == 1`（用户主动取消）与未进下载库的临时文件不计失败。
+- 暂停即断流：`cancelLoadFile(false)` 保留已下载分片，恢复时按同档位续传。
+- 完成记录保留最近 1000 条（`DownloadTaskInfo.MAX_COMPLETED_RECORDS`），不再沿用上游的 100 条。
+- 测速：250ms 采样窗口 + 1/4 权重指数平滑；进度回退（换链重算）只更新字节数、不改速度。
+- 入队门面：`DownloadQueue.enqueue/prioritize/isDownloadAllowed`（原 `DownloadManagerService` 已并入此类，该类删除）。
 
 ## 关键词过滤的行为约定
 
@@ -73,6 +104,15 @@ cd TMessagesProj/src/main/java
 $JAVA_HOME/bin/javac -encoding UTF-8 -d /tmp/kwtest/out \
   com/hebo/tmf/filter/KeywordMatcher.java com/hebo/tmf/filter/KeywordMasker.java /tmp/kwtest/Test.java
 $JAVA_HOME/bin/java -Dfile.encoding=UTF-8 -cp /tmp/kwtest/out Test
+```
+
+下载队列的纯逻辑（45 条用例：首次回调不测速、250ms 采样、1/4 平滑、进度回退、剩余时间向上取整、
+失败码三向互折、`obtain` 不改状态、`replaceAll` 替换语义）：
+
+```bash
+$JAVA_HOME/bin/javac -encoding UTF-8 -d /tmp/dltest/out \
+  com/hebo/tmf/download/DownloadTaskInfo.java com/hebo/tmf/download/DownloadTaskTracker.java /tmp/dltest/Test.java
+$JAVA_HOME/bin/java -Dfile.encoding=UTF-8 -cp /tmp/dltest/out Test   # PASSED 45 / FAILED 0
 ```
 
 集成构建（本机内存 13.8G，须限并发）：
