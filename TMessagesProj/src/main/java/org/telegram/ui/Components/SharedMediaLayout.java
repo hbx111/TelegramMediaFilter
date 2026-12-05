@@ -1478,7 +1478,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         public int filterType = FILTER_PHOTOS_AND_VIDEOS;
         public int minDurationFilter = 0;  // seconds, 0 = no limit
         public int maxDurationFilter = 0;  // seconds, 0 = no limit
-        public String searchText = "";  // filter by caption/filename
+        // fork: 当前服务端搜索词（TL_messages_search 的 q），空串表示未搜索
+        public String searchText = "";
         public boolean isFrozen;
         public ArrayList<MessageObject> frozenMessages = new ArrayList<>();
         public int frozenStartOffset;
@@ -1529,11 +1530,13 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             rawMessagesDict[loadIndex].put(messageObject.getId(), messageObject);
             if (!enc) {
                 if (messageObject.getId() > 0) {
-                    max_id[loadIndex] = Math.min(messageObject.getId(), max_id[loadIndex]);
+                    // fork: max_id 为 0 表示分页锚点尚未建立（搜索首屏重置），不能让它一直卡在 0
+                    max_id[loadIndex] = max_id[loadIndex] == 0 ? messageObject.getId() : Math.min(messageObject.getId(), max_id[loadIndex]);
                     min_id = Math.max(messageObject.getId(), min_id);
                 }
             } else {
-                max_id[loadIndex] = Math.max(messageObject.getId(), max_id[loadIndex]);
+                // fork: 同上，加密会话的 max_id 锚点也不能卡在 0
+                max_id[loadIndex] = max_id[loadIndex] == 0 ? messageObject.getId() : Math.max(messageObject.getId(), max_id[loadIndex]);
                 min_id = Math.min(messageObject.getId(), min_id);
             }
             if (!hasVideos && messageObject.isVideo()) {
@@ -1564,21 +1567,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     return false;
                 }
             }
-            if (searchText != null && !searchText.isEmpty()) {
-                boolean match = false;
-                if (messageObject.caption != null && messageObject.caption.toString().toLowerCase().contains(searchText)) {
-                    match = true;
-                }
-                if (!match) {
-                    String fileName = messageObject.getFileName();
-                    if (fileName != null && fileName.toLowerCase().contains(searchText)) {
-                        match = true;
-                    }
-                }
-                if (!match) {
-                    return false;
-                }
-            }
+            // fork: 搜索完全交给服务端 TL_messages_search，本地不再做文本子串过滤
             return true;
         }
 
@@ -3027,13 +3016,14 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                 clearBtn.setVisibility(android.view.View.GONE);
                 clearBtn.setOnClickListener(v -> {
                     if (floatingSearchInput != null) floatingSearchInput.setText("");
-                    sharedMediaData[0].searchText = "";
-                    onClientMediaFilterChanged();
+                    // fork: 清空搜索词时重新向服务端/缓存请求完整媒体列表
+                    onMediaSearchQueryChanged("");
                 });
                 flt.addView(clearBtn, LayoutHelper.createFrame(44, 44, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
 
                 android.widget.EditText searchInput = new android.widget.EditText(context);
-                searchInput.setHint("搜索视频标题/文件名");
+                // fork: 服务端 TL_messages_search，支持 #标签 与关键词
+                searchInput.setHint("搜索 #标签 或关键词");
                 searchInput.setHintTextColor(0xFF6D7F8E);
                 searchInput.setTextColor(0xFFF5F5F5);
                 searchInput.setTextSize(15);
@@ -3045,9 +3035,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
 
                 searchInput.setOnEditorActionListener((v, actionId, event) -> {
                     if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
-                        String query = searchInput.getText().toString().trim().toLowerCase();
-                        sharedMediaData[0].searchText = query;
-                        onClientMediaFilterChanged();
+                        // fork: 提交即走服务端搜索，保留原始大小写
+                        onMediaSearchQueryChanged(searchInput.getText().toString());
                         android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getContext().getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
                         if (imm != null) imm.hideSoftInputFromWindow(searchInput.getWindowToken(), 0);
                         return true;
@@ -3966,6 +3955,74 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
 
     private boolean changeTypeAnimation;
 
+    // fork: 当前 TAB_PHOTOVIDEO 生效的服务端搜索词
+    private String getActiveMediaSearchQuery(int tabType) {
+        return tabType == 0 && !TextUtils.isEmpty(sharedMediaData[0].searchText) ? sharedMediaData[0].searchText : null;
+    }
+
+    // fork: 搜索时禁止读本地缓存，必须直连服务端，避免混入无 query 的历史媒体
+    private int getMediaLoadFromCache(int tabType) {
+        return getActiveMediaSearchQuery(tabType) != null ? 0 : 1;
+    }
+
+    // fork: 搜索词变更 —— 清空列表和分页状态并立即请求服务端搜索第一页
+    private void onMediaSearchQueryChanged(String rawQuery) {
+        String query = rawQuery == null ? "" : rawQuery.trim();
+        SharedMediaData data = sharedMediaData[0];
+        data.requestIndex++;
+        data.loading = false;
+        mediaAutoPages = 0;
+        mediaAutoLoadScheduled = false;
+        data.searchText = query;
+
+        data.clearMessages();
+        data.max_id[0] = 0;
+        data.max_id[1] = 0;
+        data.min_id = 0;
+        data.startOffset = 0;
+        data.endLoadingStubs = 0;
+        data.startReached = true;
+        data.endReached[0] = false;
+        data.endReached[1] = (mergeDialogId == 0);
+        data.setTotalCount(0, 0);
+        data.setTotalCount(1, 0);
+        data.loadingAfterFastScroll = false;
+
+        MediaPage mediaPage = getMediaPage(TAB_PHOTOVIDEO);
+        if (photoVideoAdapter != null) {
+            photoVideoAdapter.notifyDataSetChanged();
+        }
+        if (mediaPage != null && mediaPage.layoutManager != null) {
+            mediaPage.layoutManager.scrollToPosition(0);
+        }
+
+        int mediaType = MediaDataController.MEDIA_PHOTOVIDEO;
+        if (data.filterType == FILTER_PHOTOS_ONLY) {
+            mediaType = MediaDataController.MEDIA_PHOTOS_ONLY;
+        } else if (data.filterType == FILTER_VIDEOS_ONLY) {
+            mediaType = MediaDataController.MEDIA_VIDEOS_ONLY;
+        }
+
+        if (!TextUtils.isEmpty(query)) {
+            if (DialogObject.isEncryptedDialog(dialog_id)) {
+                // fork: 加密会话没有服务端搜索，直接显示空结果
+                data.endReached[0] = true;
+                data.endReached[1] = true;
+                if (photoVideoAdapter != null) {
+                    photoVideoAdapter.notifyDataSetChanged();
+                }
+                return;
+            }
+            data.loading = true;
+            profileActivity.getMediaDataController().loadMedia(dialog_id, 100, 0, 0, mediaType, topicId, 0, profileActivity.getClassGuid(), data.requestIndex, null, query);
+            return;
+        }
+
+        // fork: 清空搜索后从本地缓存快速恢复正常媒体列表
+        data.loading = true;
+        profileActivity.getMediaDataController().loadMedia(dialog_id, 50, 0, 0, mediaType, topicId, 1, profileActivity.getClassGuid(), data.requestIndex, null, null);
+    }
+
     private void onClientMediaFilterChanged() {
         SharedMediaData data = sharedMediaData[0];
         data.requestIndex++;
@@ -4036,8 +4093,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         } else if (data.filterType == FILTER_VIDEOS_ONLY) {
             mediaType = MediaDataController.MEDIA_VIDEOS_ONLY;
         }
+        // fork: 搜索状态下每条续拉都透传 query 并直连服务端，每页 100 条
+        final String searchQuery = getActiveMediaSearchQuery(0);
         data.loading = true;
-        profileActivity.getMediaDataController().loadMedia(loadDialogId, 50, data.max_id[loadIndex], 0, mediaType, topicId, 1, profileActivity.getClassGuid(), data.requestIndex, null, null);
+        profileActivity.getMediaDataController().loadMedia(loadDialogId, searchQuery != null ? 100 : 50, data.max_id[loadIndex], 0, mediaType, topicId, getMediaLoadFromCache(0), profileActivity.getClassGuid(), data.requestIndex, null, searchQuery);
     }
 
     private void changeMediaFilterType() {
@@ -4072,6 +4131,15 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     mediaPage.listView.invalidate();
                 }).setDuration(200).start();
             }
+        }
+
+        // fork: 搜索状态下切换仅图片/仅视频时不能用 preloader 全量缓存，按新类型重新走服务端搜索
+        if (!TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+            sharedMediaData[0].fastScrollDataLoaded = false;
+            sharedMediaData[0].fastScrollPeriods.clear();
+            onMediaSearchQueryChanged(sharedMediaData[0].searchText);
+            delegate.updateSelectedMediaTabText();
+            return;
         }
 
         final int[] counts = sharedMediaPreloader.getLastMediaCount();
@@ -4116,6 +4184,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
 
     public void showMediaCalendar(int page, boolean fromFastScroll) {
         if (fromFastScroll && SharedMediaLayout.this.getY() != 0 && viewType == VIEW_TYPE_PROFILE_ACTIVITY) {
+            return;
+        }
+        // fork: 搜索状态下不提供按日期跳转
+        if (page == TAB_PHOTOVIDEO && !TextUtils.isEmpty(sharedMediaData[0].searchText)) {
             return;
         }
         if (fromFastScroll && (isAnyStoryPageType(page)) && getStoriesCount(page) <= 0) {
@@ -4810,6 +4882,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         if (mediaData == null) {
             return false;
         }
+        // fork: 搜索状态下禁用 preloader 全量缓存，避免覆盖服务端搜索结果
+        if (type == 0 && !TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+            return false;
+        }
         if (type == 0) {
             if (!sharedMediaData[type].fastScrollDataLoaded) {
                 sharedMediaData[type].totalCount[0] = mediaData[type].totalCount[0];
@@ -5025,12 +5101,15 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                 } else {
                     type = MediaDataController.MEDIA_URL;
                 }
+                // fork: 滚动翻页透传服务端搜索词与 fromCache
+                final String searchQuery = getActiveMediaSearchQuery(stype);
+                final int pageSize = searchQuery != null ? 100 : 50;
                 if (!sharedMediaData[stype].endReached[0]) {
                     sharedMediaData[stype].loading = true;
-                    profileActivity.getMediaDataController().loadMedia(dialog_id, 50, sharedMediaData[stype].max_id[0], 0, type, topicId, 1, profileActivity.getClassGuid(), sharedMediaData[stype].requestIndex, null, null);
+                    profileActivity.getMediaDataController().loadMedia(dialog_id, pageSize, sharedMediaData[stype].max_id[0], 0, type, topicId, getMediaLoadFromCache(stype), profileActivity.getClassGuid(), sharedMediaData[stype].requestIndex, null, searchQuery);
                 } else if (mergeDialogId != 0 && !sharedMediaData[stype].endReached[1]) {
                     sharedMediaData[stype].loading = true;
-                    profileActivity.getMediaDataController().loadMedia(mergeDialogId, 50, sharedMediaData[stype].max_id[1], 0, type, topicId, 1, profileActivity.getClassGuid(), sharedMediaData[stype].requestIndex, null, null);
+                    profileActivity.getMediaDataController().loadMedia(mergeDialogId, pageSize, sharedMediaData[stype].max_id[1], 0, type, topicId, getMediaLoadFromCache(stype), profileActivity.getClassGuid(), sharedMediaData[stype].requestIndex, null, searchQuery);
                 }
             }
 
@@ -5079,8 +5158,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         } else {
             type = MediaDataController.MEDIA_URL;
         }
+        // fork: 向上补拉同样透传服务端搜索词，避免混入无 query 的历史媒体
+        final String searchQuery = getActiveMediaSearchQuery(selectedType);
         sharedMediaData[selectedType].loading = true;
-        profileActivity.getMediaDataController().loadMedia(dialog_id, 50, 0, sharedMediaData[selectedType].min_id, type, topicId, 1, profileActivity.getClassGuid(), sharedMediaData[selectedType].requestIndex, null, null);
+        profileActivity.getMediaDataController().loadMedia(dialog_id, searchQuery != null ? 100 : 50, 0, sharedMediaData[selectedType].min_id, type, topicId, getMediaLoadFromCache(selectedType), profileActivity.getClassGuid(), sharedMediaData[selectedType].requestIndex, null, searchQuery);
     }
 
     public ActionBarMenuItem getSearchItem() {
@@ -5303,6 +5384,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         }
         for (int k = 0; k < supportedFastScrollTypes.length; k++) {
             int type = supportedFastScrollTypes[k];
+            // fork: 服务端搜索状态下按日期跳转会与稀疏搜索结果错位，跳过照片视频的 fastScroll 数据
+            if (type == 0 && !TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+                continue;
+            }
             if ((sharedMediaData[type].fastScrollDataLoaded && !force) || DialogObject.isEncryptedDialog(dialog_id)) {
                 return;
             }
@@ -6515,7 +6600,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     } else if (type == 0 && sharedMediaData[0].filterType == FILTER_VIDEOS_ONLY) {
                         mediaType = MediaDataController.MEDIA_VIDEOS_ONLY;
                     }
-                    profileActivity.getMediaDataController().loadMedia(mergeDialogId, 50, sharedMediaData[type].max_id[1], 0, mediaType, topicId, 1, profileActivity.getClassGuid(), sharedMediaData[type].requestIndex, null, null);
+                    // fork: 合并会话续拉同样透传服务端搜索词
+                    final String searchQuery = getActiveMediaSearchQuery(type);
+                    profileActivity.getMediaDataController().loadMedia(mergeDialogId, searchQuery != null ? 100 : 50, sharedMediaData[type].max_id[1], 0, mediaType, topicId, getMediaLoadFromCache(type), profileActivity.getClassGuid(), sharedMediaData[type].requestIndex, null, searchQuery);
                 }
                 if (adapter != null) {
                     RecyclerListView listView = null;
@@ -6572,7 +6659,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     scheduleMediaAutoLoad(false);
                 }
                 scrolling = true;
-            } else if (sharedMediaPreloader != null && sharedMediaData[type].rawMessages.isEmpty() && !sharedMediaData[type].loadingAfterFastScroll) {
+            } else if (sharedMediaPreloader != null && sharedMediaData[type].rawMessages.isEmpty() && !sharedMediaData[type].loadingAfterFastScroll
+                    // fork: 搜索状态下禁止用 preloader 全量缓存覆盖服务端搜索结果
+                    && (type != 0 || TextUtils.isEmpty(sharedMediaData[0].searchText))) {
                 if (fillMediaData(type)) {
                     RecyclerListView.Adapter adapter = null;
                     if (type == 0) {
@@ -6681,6 +6770,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     int type = MediaDataController.getMediaType(obj.messageOwner);
                     if (type == -1) {
                         return;
+                    }
+                    // fork: 搜索状态下新消息不直接插入，以服务端搜索结果为准
+                    if (type == 0 && !TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+                        continue;
                     }
                     if (sharedMediaData[type].startReached && sharedMediaData[type].addMessage(obj, obj.getDialogId() == dialog_id ? 0 : 1, true, enc)) {
                         updated = true;
@@ -7604,7 +7697,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     mediaPages[a].listView.setAdapter(photoVideoAdapter);
                 }
                 layoutParams.leftMargin = layoutParams.rightMargin = -dp(1);
-                if (sharedMediaData[0].fastScrollDataLoaded && !sharedMediaData[0].fastScrollPeriods.isEmpty()) {
+                // fork: 搜索/客户端过滤状态下不显示按日期 fastScroll
+                if (sharedMediaData[0].fastScrollDataLoaded && !sharedMediaData[0].fastScrollPeriods.isEmpty() && !sharedMediaData[0].hasClientFilter()) {
                     fastScrollVisible = true;
                 }
                 spanCount = mediaColumnsCount[0];
@@ -7819,6 +7913,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                 if (!sharedMediaData[dataType].loading && !sharedMediaData[dataType].endReached[0] && sharedMediaData[dataType].rawMessages.isEmpty()) {
                     sharedMediaData[dataType].loading = true;
                     documentsAdapter.notifyDataSetChanged();
+                    // fork: 切回 TAB_PHOTOVIDEO 首次加载也要透传服务端搜索词
+                    final String searchQuery = getActiveMediaSearchQuery(dataType);
                     int mediaType = dataType;
                     if (dataType == 0) {
                         if (sharedMediaData[0].filterType == FILTER_PHOTOS_ONLY) {
@@ -7827,7 +7923,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                             mediaType = MediaDataController.MEDIA_VIDEOS_ONLY;
                         }
                     }
-                    profileActivity.getMediaDataController().loadMedia(dialog_id, 50, 0, 0, mediaType, topicId, 1, profileActivity.getClassGuid(), sharedMediaData[dataType].requestIndex, null, null);
+                    profileActivity.getMediaDataController().loadMedia(dialog_id, searchQuery != null ? 100 : 50, 0, 0, mediaType, topicId, getMediaLoadFromCache(dataType), profileActivity.getClassGuid(), sharedMediaData[dataType].requestIndex, null, searchQuery);
                 }
                 if (dataType == 0) {
                     scheduleMediaAutoLoad(false);
@@ -13635,7 +13731,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         if (DialogObject.isEncryptedDialog(dialog_id) || user != null && user.bot) {
             return true;
         }
-        o.add(R.drawable.msg_calendar2, getString(R.string.Calendar), false, true, () -> showMediaCalendar(tab, false));
+        // fork: 搜索状态下禁用按日期跳转，避免跳转结果与搜索词混在一起
+        if (tab != TAB_PHOTOVIDEO || TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+            o.add(R.drawable.msg_calendar2, getString(R.string.Calendar), false, true, () -> showMediaCalendar(tab, false));
+        }
         if (info != null && !isStoriesView()) {
             final TLRPC.Chat chat = MessagesController.getInstance(currentAccount).getChat(info.id);
             if (chat != null && chat.admin_rights != null && chat.admin_rights.edit_stories) {

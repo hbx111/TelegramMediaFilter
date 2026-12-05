@@ -4161,11 +4161,13 @@ public class MediaDataController extends BaseController {
 
     public void loadMedia(long dialogId, int count, int max_id, int min_id, int type, long topicId, int fromCache, int classGuid, int requestIndex, ReactionsLayoutInBubble.VisibleReaction tag, String query) {
         boolean isChannel = DialogObject.isChatDialog(dialogId) && ChatObject.isChannel(-dialogId, currentAccount);
+        // fork: 有搜索词时走服务端 TL_messages_search，绝不读本地 media_v4
+        final boolean isSearchQuery = !TextUtils.isEmpty(query);
 
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("load media did " + dialogId + " count = " + count + " max_id " + max_id + " type = " + type + " cache = " + fromCache + " classGuid = " + classGuid);
         }
-        if (fromCache != 0 && TextUtils.isEmpty(query) || DialogObject.isEncryptedDialog(dialogId)) {
+        if (!isSearchQuery && fromCache != 0 || DialogObject.isEncryptedDialog(dialogId)) {
             loadMediaDatabase(dialogId, count, max_id, min_id, type, topicId, tag, classGuid, isChannel, fromCache, requestIndex);
         } else {
             TLRPC.TL_messages_search req = new TLRPC.TL_messages_search();
@@ -4225,11 +4227,21 @@ public class MediaDataController extends BaseController {
                     boolean topReached;
                     if (min_id != 0) {
                         topReached = res.messages.size() <= 1;
+                    } else if (isSearchQuery) {
+                        // fork: 频道/超级群组返回 TL_messages_channelMessages，不能用 !TL_messages_messagesSlice 判到底；
+                        // 仅在结果为空、非分页 TL_messages_messages、或首屏已覆盖全部 res.count 时判到底
+                        topReached = res.messages.isEmpty()
+                                || res instanceof TLRPC.TL_messages_messages
+                                || (max_id == 0 && res.count > 0 && res.messages.size() >= res.count);
                     } else {
                         topReached = res.messages.size() == 0;
                     }
 
-                    processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex);
+                    processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, isSearchQuery);
+                } else if (isSearchQuery) {
+                    // fork: 服务端搜索失败也必须结束 loading，避免 UI 卡在加载状态
+                    AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(
+                            NotificationCenter.mediaDidLoad, dialogId, 0, new ArrayList<MessageObject>(), classGuid, type, true, min_id != 0, requestIndex));
                 }
             });
             getConnectionsManager().bindRequestToGuid(reqId, classGuid);
@@ -4483,6 +4495,11 @@ public class MediaDataController extends BaseController {
     }
 
     private void processLoadedMedia(TLRPC.messages_Messages res, long dialogId, int count, int max_id, int min_id, int type, long topicId, int fromCache, int classGuid, boolean isChannel, boolean topReached, int requestIndex) {
+        // fork: 旧签名保持行为不变，搜索标记默认 false
+        processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, fromCache, classGuid, isChannel, topReached, requestIndex, false);
+    }
+
+    private void processLoadedMedia(TLRPC.messages_Messages res, long dialogId, int count, int max_id, int min_id, int type, long topicId, int fromCache, int classGuid, boolean isChannel, boolean topReached, int requestIndex, boolean isSearchQuery) {
         if (BuildVars.LOGS_ENABLED) {
             int messagesCount = 0;
             if (res != null && res.messages != null) {
@@ -4490,7 +4507,7 @@ public class MediaDataController extends BaseController {
             }
             FileLog.d("process load media messagesCount " + messagesCount + " did " + dialogId + " topicId " + topicId + " count = " + count + " max_id=" + max_id + " min_id=" + min_id + " type = " + type + " cache = " + fromCache + " classGuid = " + classGuid + " topReached=" + topReached);
         }
-        if (fromCache != 0 && res != null && res.messages != null && ((res.messages.isEmpty() && min_id == 0) || (res.messages.size() <= 1 && min_id != 0)) && !DialogObject.isEncryptedDialog(dialogId)) {
+        if (!isSearchQuery && fromCache != 0 && res != null && res.messages != null && ((res.messages.isEmpty() && min_id == 0) || (res.messages.size() <= 1 && min_id != 0)) && !DialogObject.isEncryptedDialog(dialogId)) {
             if (fromCache == 2) {
                 return;
             }
@@ -4499,7 +4516,10 @@ public class MediaDataController extends BaseController {
             if (fromCache == 0) {
                 ImageLoader.saveMessagesThumbs(res.messages);
                 getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);
-                putMediaDatabase(dialogId, topicId, type, res.messages, max_id, min_id, topReached);
+                if (!isSearchQuery) {
+                    // fork: 稀疏的服务端搜索结果不得写入本地 media_v4 缓存
+                    putMediaDatabase(dialogId, topicId, type, res.messages, max_id, min_id, topReached);
+                }
             }
 
             Utilities.searchQueue.postRunnable(() -> {
