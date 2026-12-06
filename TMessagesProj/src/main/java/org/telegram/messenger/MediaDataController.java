@@ -4183,7 +4183,10 @@ public class MediaDataController extends BaseController {
                 req.saved_reaction.add(tag.toTLReaction());
             }
 
-            if (type == MEDIA_PHOTOVIDEO) {
+            // fork: 搜索时统一抓 PhotoVideo 锚点，避免多视频相册封面图被仅视频/时长筛选漏掉
+            if (isSearchQuery && (type == MEDIA_PHOTOVIDEO || type == MEDIA_PHOTOS_ONLY || type == MEDIA_VIDEOS_ONLY)) {
+                req.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
+            } else if (type == MEDIA_PHOTOVIDEO) {
                 req.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
             } else if (type == MEDIA_PHOTOS_ONLY) {
                 req.filter = new TLRPC.TL_inputMessagesFilterPhotos();
@@ -4237,7 +4240,12 @@ public class MediaDataController extends BaseController {
                         topReached = res.messages.size() == 0;
                     }
 
-                    processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, isSearchQuery);
+                    // fork: 搜索命中相册首条时展开同 grouped_id 的整组兄弟媒体；topReached 必须基于展开前结果
+                    if (isSearchQuery && (type == MEDIA_PHOTOVIDEO || type == MEDIA_PHOTOS_ONLY || type == MEDIA_VIDEOS_ONLY) && !res.messages.isEmpty()) {
+                        expandGroupedMediaForSearch(res, dialogId, count, max_id, min_id, type, topicId, classGuid, isChannel, topReached, requestIndex);
+                    } else {
+                        processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, isSearchQuery);
+                    }
                 } else if (isSearchQuery) {
                     // fork: 服务端搜索失败也必须结束 loading，避免 UI 卡在加载状态
                     AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(
@@ -4245,6 +4253,122 @@ public class MediaDataController extends BaseController {
                 }
             });
             getConnectionsManager().bindRequestToGuid(reqId, classGuid);
+        }
+    }
+
+    // fork: 服务端搜索只返回带 #标签 caption 的相册首条，按 grouped_id 批量补全整组媒体
+    private void expandGroupedMediaForSearch(TLRPC.messages_Messages res, long dialogId, int count, int max_id, int min_id, int type, long topicId, int classGuid, boolean isChannel, boolean topReached, int requestIndex) {
+        HashSet<Long> targetGroupedIds = new HashSet<>();
+        HashSet<Integer> existingIds = new HashSet<>();
+        HashSet<Integer> probeSet = new HashSet<>();
+        for (int a = 0; a < res.messages.size(); a++) {
+            TLRPC.Message m = res.messages.get(a);
+            existingIds.add(m.id);
+            if (m.grouped_id != 0 && m.id > 0) {
+                targetGroupedIds.add(m.grouped_id);
+            }
+        }
+        if (targetGroupedIds.isEmpty()) {
+            processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, true);
+            return;
+        }
+        for (int a = 0; a < res.messages.size(); a++) {
+            TLRPC.Message m = res.messages.get(a);
+            if (m.grouped_id != 0 && m.id > 0) {
+                int start = Math.max(1, m.id - 9);
+                int end = m.id + 9;
+                for (int id = start; id <= end; id++) {
+                    if (!existingIds.contains(id)) {
+                        probeSet.add(id);
+                    }
+                }
+            }
+        }
+        if (probeSet.isEmpty()) {
+            processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, true);
+            return;
+        }
+        final TLRPC.InputChannel inputChannel;
+        if (isChannel) {
+            inputChannel = getMessagesController().getInputChannel(-dialogId);
+            if (inputChannel == null) {
+                processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, true);
+                return;
+            }
+        } else {
+            inputChannel = null;
+        }
+
+        final ArrayList<Integer> probeIds = new ArrayList<>(probeSet);
+        Collections.sort(probeIds);
+        final int batchSize = 150;
+        final Object lock = new Object();
+        final int totalBatches = (probeIds.size() + batchSize - 1) / batchSize;
+        final int[] remaining = new int[]{totalBatches};
+        final ArrayList<TLRPC.Message> extraMessages = new ArrayList<>();
+        final ArrayList<TLRPC.User> extraUsers = new ArrayList<>();
+        final ArrayList<TLRPC.Chat> extraChats = new ArrayList<>();
+
+        for (int b = 0; b < totalBatches; b++) {
+            final List<Integer> batch = probeIds.subList(b * batchSize, Math.min(probeIds.size(), (b + 1) * batchSize));
+            TLObject req;
+            if (isChannel) {
+                TLRPC.TL_channels_getMessages r = new TLRPC.TL_channels_getMessages();
+                r.channel = inputChannel;
+                r.id.addAll(batch);
+                req = r;
+            } else {
+                TLRPC.TL_messages_getMessages r = new TLRPC.TL_messages_getMessages();
+                r.id.addAll(batch);
+                req = r;
+            }
+            int batchReqId = getConnectionsManager().sendRequest(req, (response, error) -> {
+                if (error == null && response instanceof TLRPC.messages_Messages) {
+                    TLRPC.messages_Messages batchRes = (TLRPC.messages_Messages) response;
+                    synchronized (lock) {
+                        for (int a = 0; a < batchRes.messages.size(); a++) {
+                            TLRPC.Message m = batchRes.messages.get(a);
+                            if (m instanceof TLRPC.TL_messageEmpty || m instanceof TLRPC.TL_messageService
+                                    || m.grouped_id == 0 || !targetGroupedIds.contains(m.grouped_id)
+                                    || m.media == null || m.media instanceof TLRPC.TL_messageMediaEmpty
+                                    || existingIds.contains(m.id)) {
+                                continue;
+                            }
+                            existingIds.add(m.id);
+                            extraMessages.add(m);
+                        }
+                        extraUsers.addAll(batchRes.users);
+                        extraChats.addAll(batchRes.chats);
+                    }
+                }
+                synchronized (lock) {
+                    if (--remaining[0] == 0) {
+                        getMessagesController().removeDeletedMessagesFromArray(dialogId, extraMessages);
+                        res.messages.addAll(extraMessages);
+                        Collections.sort(res.messages, (a, b1) -> Integer.compare(b1.id, a.id));
+                        HashSet<Long> userIds = new HashSet<>();
+                        for (int a = 0; a < res.users.size(); a++) {
+                            userIds.add(res.users.get(a).id);
+                        }
+                        for (int a = 0; a < extraUsers.size(); a++) {
+                            if (userIds.add(extraUsers.get(a).id)) {
+                                res.users.add(extraUsers.get(a));
+                            }
+                        }
+                        HashSet<Long> chatIds = new HashSet<>();
+                        for (int a = 0; a < res.chats.size(); a++) {
+                            chatIds.add(res.chats.get(a).id);
+                        }
+                        for (int a = 0; a < extraChats.size(); a++) {
+                            if (chatIds.add(extraChats.get(a).id)) {
+                                res.chats.add(extraChats.get(a));
+                            }
+                        }
+                        processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, true);
+                    }
+                }
+            });
+            getConnectionsManager().bindRequestToGuid(batchReqId, classGuid);
         }
     }
 
