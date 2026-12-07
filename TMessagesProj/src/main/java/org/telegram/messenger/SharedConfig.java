@@ -622,7 +622,6 @@ public class SharedConfig {
             }
             streamMedia = preferences.getBoolean("streamMedia", true);
             saveStreamMedia = preferences.getBoolean("saveStreamMedia", true);
-            showMediaSpoilers = true;
             pauseMusicOnRecord = preferences.getBoolean("pauseMusicOnRecord", true);
             pauseMusicOnMedia = preferences.getBoolean("pauseMusicOnMedia", false);
             // compact mode is still in development: private beta only
@@ -1356,14 +1355,6 @@ public class SharedConfig {
         SharedPreferences preferences = MessagesController.getGlobalMainSettings();
         SharedPreferences.Editor editor = preferences.edit();
         editor.putBoolean("saveStreamMedia", saveStreamMedia);
-        editor.apply();
-    }
-
-    public static void toggleShowMediaSpoilers() {
-        showMediaSpoilers = !showMediaSpoilers;
-        SharedPreferences preferences = MessagesController.getGlobalMainSettings();
-        SharedPreferences.Editor editor = preferences.edit();
-        editor.putBoolean("showMediaSpoilers", showMediaSpoilers);
         editor.apply();
     }
 

@@ -1147,6 +1147,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                         }
                         type = 0;
                     }
+                    int requestIndex = (Integer) args[7];
+                    if (requestIndex != sharedMediaData[type].requestIndex) {
+                        return;
+                    }
                     if (type != 0 && type != 1 && type != 2 && type != 4) {
                         sharedMediaData[type].setTotalCount(loadIndex, (Integer) args[1]);
                     }
@@ -1527,16 +1531,18 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                 rawMessageLoadIndexes.add(loadIndex);
             }
             rawMessagesDict[loadIndex].put(messageObject.getId(), messageObject);
-            if (!enc) {
-                if (messageObject.getId() > 0) {
-                    // fork: max_id 为 0 表示分页锚点尚未建立（搜索首屏重置），不能让它一直卡在 0
-                    max_id[loadIndex] = max_id[loadIndex] == 0 ? messageObject.getId() : Math.min(messageObject.getId(), max_id[loadIndex]);
-                    min_id = Math.max(messageObject.getId(), min_id);
+            if (!messageObject.isSearchExpandedSibling) {
+                if (!enc) {
+                    if (messageObject.getId() > 0) {
+                        // fork: max_id 为 0 表示分页锚点尚未建立（搜索首屏重置），不能让它一直卡在 0
+                        max_id[loadIndex] = max_id[loadIndex] == 0 ? messageObject.getId() : Math.min(messageObject.getId(), max_id[loadIndex]);
+                        min_id = Math.max(messageObject.getId(), min_id);
+                    }
+                } else {
+                    // fork: 同上，加密会话的 max_id 锚点也不能卡在 0
+                    max_id[loadIndex] = max_id[loadIndex] == 0 ? messageObject.getId() : Math.max(messageObject.getId(), max_id[loadIndex]);
+                    min_id = Math.min(messageObject.getId(), min_id);
                 }
-            } else {
-                // fork: 同上，加密会话的 max_id 锚点也不能卡在 0
-                max_id[loadIndex] = max_id[loadIndex] == 0 ? messageObject.getId() : Math.max(messageObject.getId(), max_id[loadIndex]);
-                min_id = Math.min(messageObject.getId(), min_id);
             }
             if (!hasVideos && messageObject.isVideo()) {
                 hasVideos = true;
@@ -2079,8 +2085,14 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     if (mediaPages[0].selectedType == TAB_PHOTOVIDEO) {
                         cancelPendingMediaSearch();
                         final String trimmed = editText.getText().toString().trim();
-                        if (!TextUtils.equals(trimmed, sharedMediaData[0].searchText)) {
+                        boolean shouldRetryEmpty = !TextUtils.isEmpty(trimmed)
+                                && sharedMediaData[0].messages.isEmpty()
+                                && !sharedMediaData[0].loading
+                                && !sharedMediaData[0].endReached[0];
+                        if (!TextUtils.equals(trimmed, sharedMediaData[0].searchText) || shouldRetryEmpty) {
                             onMediaSearchQueryChanged(trimmed);
+                        } else if (searchItem != null && !sharedMediaData[0].loading) {
+                            searchItem.setShowSearchProgress(false);
                         }
                         AndroidUtilities.hideKeyboard(editText);
                     }
@@ -3959,7 +3971,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         if (photoVideoAdapter != null) {
             photoVideoAdapter.notifyDataSetChanged();
         }
-        if (mediaPage != null && mediaPage.layoutManager != null) {
+        if (mediaPage != null && mediaPage == mediaPages[0] && mediaPage.layoutManager != null) {
             mediaPage.layoutManager.scrollToPosition(0);
         }
 
@@ -6631,7 +6643,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                         sharedMediaData[type].loadingAfterFastScroll = false;
                     }
                 }
-                if (type == 0) {
+                if (type == 0 && !arr.isEmpty()) {
                     scheduleMediaAutoLoad(false);
                 }
                 scrolling = true;

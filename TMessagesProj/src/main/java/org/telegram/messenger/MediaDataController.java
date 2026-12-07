@@ -4183,10 +4183,8 @@ public class MediaDataController extends BaseController {
                 req.saved_reaction.add(tag.toTLReaction());
             }
 
-            // fork: 搜索时统一抓 PhotoVideo 锚点，避免多视频相册封面图被仅视频/时长筛选漏掉
-            if (isSearchQuery && (type == MEDIA_PHOTOVIDEO || type == MEDIA_PHOTOS_ONLY || type == MEDIA_VIDEOS_ONLY)) {
-                req.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
-            } else if (type == MEDIA_PHOTOVIDEO) {
+            // fork: 搜索时仅图片/仅视频也统一抓 PhotoVideo 锚点（避免多视频相册封面图被漏掉），下游 matchesFilters 再按具体类型过滤
+            if (type == MEDIA_PHOTOVIDEO || isSearchQuery && (type == MEDIA_PHOTOS_ONLY || type == MEDIA_VIDEOS_ONLY)) {
                 req.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
             } else if (type == MEDIA_PHOTOS_ONLY) {
                 req.filter = new TLRPC.TL_inputMessagesFilterPhotos();
@@ -4221,6 +4219,10 @@ public class MediaDataController extends BaseController {
                 }
             }
             if (req.peer == null) {
+                if (isSearchQuery) {
+                    AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(
+                            NotificationCenter.mediaDidLoad, dialogId, 0, new ArrayList<MessageObject>(), classGuid, type, true, min_id != 0, requestIndex));
+                }
                 return;
             }
             int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {
@@ -4247,9 +4249,10 @@ public class MediaDataController extends BaseController {
                         processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, isSearchQuery);
                     }
                 } else if (isSearchQuery) {
-                    // fork: 服务端搜索失败也必须结束 loading，避免 UI 卡在加载状态
+                    // fork: 仅确定性错误（400/403）标记 endReached，网络抖动/FLOOD_WAIT 等瞬态错误只结束 loading 允许用户滚动或回车重试
+                    boolean finalEnd = error == null || error.code == 400 || error.code == 403;
                     AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(
-                            NotificationCenter.mediaDidLoad, dialogId, 0, new ArrayList<MessageObject>(), classGuid, type, true, min_id != 0, requestIndex));
+                            NotificationCenter.mediaDidLoad, dialogId, 0, new ArrayList<MessageObject>(), classGuid, type, finalEnd, min_id != 0, requestIndex));
                 }
             });
             getConnectionsManager().bindRequestToGuid(reqId, classGuid);
@@ -4261,26 +4264,44 @@ public class MediaDataController extends BaseController {
         HashSet<Long> targetGroupedIds = new HashSet<>();
         HashSet<Integer> existingIds = new HashSet<>();
         HashSet<Integer> probeSet = new HashSet<>();
+        HashMap<Long, int[]> groupBounds = new HashMap<>();
         for (int a = 0; a < res.messages.size(); a++) {
             TLRPC.Message m = res.messages.get(a);
             existingIds.add(m.id);
             if (m.grouped_id != 0 && m.id > 0) {
                 targetGroupedIds.add(m.grouped_id);
+                int[] bounds = groupBounds.get(m.grouped_id);
+                if (bounds == null) {
+                    groupBounds.put(m.grouped_id, new int[]{m.id, m.id});
+                } else {
+                    if (m.id < bounds[0]) {
+                        bounds[0] = m.id;
+                    }
+                    if (m.id > bounds[1]) {
+                        bounds[1] = m.id;
+                    }
+                }
             }
         }
         if (targetGroupedIds.isEmpty()) {
             processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, true);
             return;
         }
-        for (int a = 0; a < res.messages.size(); a++) {
-            TLRPC.Message m = res.messages.get(a);
-            if (m.grouped_id != 0 && m.id > 0) {
-                int start = Math.max(1, m.id - 9);
-                int end = m.id + 9;
-                for (int id = start; id <= end; id++) {
-                    if (!existingIds.contains(id)) {
-                        probeSet.add(id);
-                    }
+        for (HashMap.Entry<Long, int[]> entry : groupBounds.entrySet()) {
+            int[] bounds = entry.getValue();
+            int start;
+            int end;
+            if (bounds[1] - bounds[0] <= 9) {
+                // 相册最多 10 个连续 id，兄弟消息不可能落在首尾之外
+                start = Math.max(1, bounds[1] - 9);
+                end = bounds[0] + 9;
+            } else {
+                start = Math.max(1, bounds[0] - 9);
+                end = bounds[1] + 9;
+            }
+            for (int id = start; id <= end; id++) {
+                if (!existingIds.contains(id)) {
+                    probeSet.add(id);
                 }
             }
         }
@@ -4323,9 +4344,10 @@ public class MediaDataController extends BaseController {
                 req = r;
             }
             int batchReqId = getConnectionsManager().sendRequest(req, (response, error) -> {
-                if (error == null && response instanceof TLRPC.messages_Messages) {
-                    TLRPC.messages_Messages batchRes = (TLRPC.messages_Messages) response;
-                    synchronized (lock) {
+                boolean finish;
+                synchronized (lock) {
+                    if (error == null && response instanceof TLRPC.messages_Messages) {
+                        TLRPC.messages_Messages batchRes = (TLRPC.messages_Messages) response;
                         for (int a = 0; a < batchRes.messages.size(); a++) {
                             TLRPC.Message m = batchRes.messages.get(a);
                             if (m instanceof TLRPC.TL_messageEmpty || m instanceof TLRPC.TL_messageService
@@ -4339,33 +4361,38 @@ public class MediaDataController extends BaseController {
                         }
                         extraUsers.addAll(batchRes.users);
                         extraChats.addAll(batchRes.chats);
+                    } else if (BuildVars.LOGS_ENABLED) {
+                        FileLog.e("expandGroupedMediaForSearch batch failed: " + (error != null ? error.code + " " + error.text : "unexpected response"));
                     }
+                    finish = --remaining[0] == 0;
                 }
-                synchronized (lock) {
-                    if (--remaining[0] == 0) {
-                        getMessagesController().removeDeletedMessagesFromArray(dialogId, extraMessages);
-                        res.messages.addAll(extraMessages);
-                        Collections.sort(res.messages, (a, b1) -> Integer.compare(b1.id, a.id));
-                        HashSet<Long> userIds = new HashSet<>();
-                        for (int a = 0; a < res.users.size(); a++) {
-                            userIds.add(res.users.get(a).id);
-                        }
-                        for (int a = 0; a < extraUsers.size(); a++) {
-                            if (userIds.add(extraUsers.get(a).id)) {
-                                res.users.add(extraUsers.get(a));
-                            }
-                        }
-                        HashSet<Long> chatIds = new HashSet<>();
-                        for (int a = 0; a < res.chats.size(); a++) {
-                            chatIds.add(res.chats.get(a).id);
-                        }
-                        for (int a = 0; a < extraChats.size(); a++) {
-                            if (chatIds.add(extraChats.get(a).id)) {
-                                res.chats.add(extraChats.get(a));
-                            }
-                        }
-                        processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, true);
+                if (finish) {
+                    getMessagesController().removeDeletedMessagesFromArray(dialogId, extraMessages);
+                    HashSet<Integer> expandedSiblingIds = new HashSet<>();
+                    for (int a = 0; a < extraMessages.size(); a++) {
+                        expandedSiblingIds.add(extraMessages.get(a).id);
                     }
+                    res.messages.addAll(extraMessages);
+                    Collections.sort(res.messages, (a, b1) -> Integer.compare(b1.id, a.id));
+                    HashSet<Long> userIds = new HashSet<>();
+                    for (int a = 0; a < res.users.size(); a++) {
+                        userIds.add(res.users.get(a).id);
+                    }
+                    for (int a = 0; a < extraUsers.size(); a++) {
+                        if (userIds.add(extraUsers.get(a).id)) {
+                            res.users.add(extraUsers.get(a));
+                        }
+                    }
+                    HashSet<Long> chatIds = new HashSet<>();
+                    for (int a = 0; a < res.chats.size(); a++) {
+                        chatIds.add(res.chats.get(a).id);
+                    }
+                    for (int a = 0; a < extraChats.size(); a++) {
+                        if (chatIds.add(extraChats.get(a).id)) {
+                            res.chats.add(extraChats.get(a));
+                        }
+                    }
+                    processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex, true, expandedSiblingIds);
                 }
             });
             getConnectionsManager().bindRequestToGuid(batchReqId, classGuid);
@@ -4624,6 +4651,10 @@ public class MediaDataController extends BaseController {
     }
 
     private void processLoadedMedia(TLRPC.messages_Messages res, long dialogId, int count, int max_id, int min_id, int type, long topicId, int fromCache, int classGuid, boolean isChannel, boolean topReached, int requestIndex, boolean isSearchQuery) {
+        processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, fromCache, classGuid, isChannel, topReached, requestIndex, isSearchQuery, null);
+    }
+
+    private void processLoadedMedia(TLRPC.messages_Messages res, long dialogId, int count, int max_id, int min_id, int type, long topicId, int fromCache, int classGuid, boolean isChannel, boolean topReached, int requestIndex, boolean isSearchQuery, HashSet<Integer> expandedSiblingIds) {
         if (BuildVars.LOGS_ENABLED) {
             int messagesCount = 0;
             if (res != null && res.messages != null) {
@@ -4656,6 +4687,9 @@ public class MediaDataController extends BaseController {
                 for (int a = 0; a < res.messages.size(); a++) {
                     TLRPC.Message message = res.messages.get(a);
                     MessageObject messageObject = new MessageObject(currentAccount, message, usersDict, true, false);
+                    if (expandedSiblingIds != null && expandedSiblingIds.contains(message.id)) {
+                        messageObject.isSearchExpandedSibling = true;
+                    }
                     messageObject.createStrippedThumb();
                     objects.add(messageObject);
                 }

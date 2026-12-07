@@ -272,6 +272,7 @@ public class MessageObject {
     public boolean isSpoilersRevealed;
     public boolean isMediaSpoilersRevealed;
     public boolean isMediaSpoilersRevealedInSharedMedia;
+    public boolean isSearchExpandedSibling;
     public boolean revealingMediaSpoilers;
     public byte[] sponsoredId;
     public String sponsoredTitle, sponsoredUrl;
