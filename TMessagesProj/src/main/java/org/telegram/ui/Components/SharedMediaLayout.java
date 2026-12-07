@@ -755,8 +755,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
     public TextView saveItem;
     public ImageView photoVideoOptionsItem;
     private ActionBarMenuItem pikpakItem;
-    private android.view.View floatingSearchBar;
-    private android.widget.EditText floatingSearchInput;
+    private Runnable mediaSearchRunnable;
     private static final int MAX_MEDIA_AUTO_PAGES_PER_BURST = 8;
     private int mediaAutoPages;
     private boolean mediaAutoLoadScheduled;
@@ -1960,6 +1959,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     if (optionsSearchImageView != null) {
                         optionsSearchImageView.animate().scaleX(0.6f).scaleY(0.6f).alpha(0).setDuration(320).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).start();
                     }
+                    if (getSelectedTab() == TAB_PHOTOVIDEO && searchItem != null) {
+                        searchItem.setSearchFieldHint(getString(R.string.Search));
+                    }
                 }
 
                 @Override
@@ -1992,6 +1994,13 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     if (optionsSearchImageView != null) {
                         optionsSearchImageView.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(320).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).start();
                     }
+                    cancelPendingMediaSearch();
+                    if (searchItem != null) {
+                        searchItem.setShowSearchProgress(false);
+                    }
+                    if (!TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+                        onMediaSearchQueryChanged("");
+                    }
                     if (ignoreSearchCollapse) {
                         ignoreSearchCollapse = false;
                         return;
@@ -2010,7 +2019,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     }
                     setSearchItemVisibility(View.GONE);
                     searchWas = text.length() != 0 || searchingReaction != null;
-                    post(() -> switchToCurrentSelectedMode(false));
+                    if (mediaPages[0].selectedType != TAB_PHOTOVIDEO) {
+                        post(() -> switchToCurrentSelectedMode(false));
+                    }
                     if (mediaPages[0].selectedType == TAB_FILES) {
                         if (documentsSearchAdapter == null) {
                             return;
@@ -2036,12 +2047,43 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                             return;
                         }
                         savedMessagesSearchAdapter.search(text, searchingReaction);
+                    } else if (mediaPages[0].selectedType == TAB_PHOTOVIDEO) {
+                        cancelPendingMediaSearch();
+                        final String trimmed = text.trim();
+                        if (TextUtils.isEmpty(trimmed)) {
+                            if (!TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+                                onMediaSearchQueryChanged("");
+                            }
+                            if (searchItem != null) {
+                                searchItem.setShowSearchProgress(false);
+                            }
+                        } else {
+                            if (searchItem != null) {
+                                searchItem.setShowSearchProgress(true);
+                            }
+                            AndroidUtilities.runOnUIThread(mediaSearchRunnable = () -> {
+                                mediaSearchRunnable = null;
+                                if (!TextUtils.equals(trimmed, sharedMediaData[0].searchText)) {
+                                    onMediaSearchQueryChanged(trimmed);
+                                } else if (searchItem != null && !sharedMediaData[0].loading) {
+                                    searchItem.setShowSearchProgress(false);
+                                }
+                            }, 300);
+                        }
                     }
                 }
 
                 @Override
                 public void onSearchPressed(EditText editText) {
                     super.onSearchPressed(editText);
+                    if (mediaPages[0].selectedType == TAB_PHOTOVIDEO) {
+                        cancelPendingMediaSearch();
+                        final String trimmed = editText.getText().toString().trim();
+                        if (!TextUtils.equals(trimmed, sharedMediaData[0].searchText)) {
+                            onMediaSearchQueryChanged(trimmed);
+                        }
+                        AndroidUtilities.hideKeyboard(editText);
+                    }
                     if (savedMessagesContainer != null) {
                         savedMessagesContainer.chatActivity.hitSearch();
                     }
@@ -2989,93 +3031,6 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             mediaPages[a].listView.setLayoutManager(layoutManager);
             mediaPages[a].listView.addOnItemTouchListener(getMediaItemRangeSelector());
             mediaPages[a].addView(mediaPages[a].listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
-            mediaPages[a].listView.setPadding(0, 0, 0, dp(56));
-            mediaPages[a].listView.setClipToPadding(false);
-
-            // Floating search bar inside MediaPage
-            if (a == 0) {
-                android.widget.FrameLayout flt = new android.widget.FrameLayout(context);
-                flt.setId(android.view.View.generateViewId());
-
-                android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-                bg.setColor(0xE617212B);
-                bg.setCornerRadius(dp(14));
-                flt.setBackground(bg);
-                flt.setElevation(dp(8));
-
-                android.widget.ImageView searchIcon = new android.widget.ImageView(context);
-                searchIcon.setImageResource(R.drawable.msg_search);
-                searchIcon.setColorFilter(0xFF8B9DB1);
-                searchIcon.setPadding(dp(14), dp(14), dp(6), dp(14));
-                flt.addView(searchIcon, LayoutHelper.createFrame(44, 44, Gravity.LEFT | Gravity.CENTER_VERTICAL));
-
-                android.widget.ImageView clearBtn = new android.widget.ImageView(context);
-                clearBtn.setImageResource(R.drawable.msg_close);
-                clearBtn.setColorFilter(0xFF8B9DB1);
-                clearBtn.setPadding(dp(8), dp(8), dp(14), dp(8));
-                clearBtn.setVisibility(android.view.View.GONE);
-                clearBtn.setOnClickListener(v -> {
-                    if (floatingSearchInput != null) floatingSearchInput.setText("");
-                    // fork: 清空搜索词时重新向服务端/缓存请求完整媒体列表
-                    onMediaSearchQueryChanged("");
-                });
-                flt.addView(clearBtn, LayoutHelper.createFrame(44, 44, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
-
-                android.widget.EditText searchInput = new android.widget.EditText(context);
-                // fork: 服务端 TL_messages_search，支持 #标签 与关键词
-                searchInput.setHint("搜索 #标签 或关键词");
-                searchInput.setHintTextColor(0xFF6D7F8E);
-                searchInput.setTextColor(0xFFF5F5F5);
-                searchInput.setTextSize(15);
-                searchInput.setSingleLine(true);
-                searchInput.setBackgroundDrawable(null);
-                searchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
-                searchInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
-                searchInput.setPadding(dp(4), dp(12), dp(4), dp(12));
-
-                searchInput.setOnEditorActionListener((v, actionId, event) -> {
-                    if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
-                        // fork: 提交即走服务端搜索，保留原始大小写
-                        onMediaSearchQueryChanged(searchInput.getText().toString());
-                        android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getContext().getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
-                        if (imm != null) imm.hideSoftInputFromWindow(searchInput.getWindowToken(), 0);
-                        return true;
-                    }
-                    return false;
-                });
-
-                this.floatingSearchInput = searchInput;
-
-                searchInput.addTextChangedListener(new android.text.TextWatcher() {
-                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                    @Override
-                    public void afterTextChanged(android.text.Editable s) {
-                        clearBtn.setVisibility(s.length() > 0 ? android.view.View.VISIBLE : android.view.View.GONE);
-                    }
-                });
-
-                android.widget.FrameLayout.LayoutParams inputLp = new android.widget.FrameLayout.LayoutParams(
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-                );
-                inputLp.leftMargin = dp(44);
-                inputLp.rightMargin = dp(44);
-                flt.addView(searchInput, inputLp);
-
-                this.floatingSearchBar = flt;
-
-                android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                    dp(48),
-                    Gravity.BOTTOM
-                );
-                lp.leftMargin = dp(12);
-                lp.rightMargin = dp(12);
-                lp.bottomMargin = dp(8);
-                mediaPages[a].addView(flt, lp);
-            }
-
             mediaPages[a].animationSupportingListView = new InternalListView(context);
             mediaPages[a].animationSupportingListView.setLayoutManager(mediaPages[a].animationSupportingLayoutManager = new GridLayoutManager(context, 3) {
 
@@ -3965,6 +3920,13 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         return getActiveMediaSearchQuery(tabType) != null ? 0 : 1;
     }
 
+    private void cancelPendingMediaSearch() {
+        if (mediaSearchRunnable != null) {
+            AndroidUtilities.cancelRunOnUIThread(mediaSearchRunnable);
+            mediaSearchRunnable = null;
+        }
+    }
+
     // fork: 搜索词变更 —— 清空列表和分页状态并立即请求服务端搜索第一页
     private void onMediaSearchQueryChanged(String rawQuery) {
         String query = rawQuery == null ? "" : rawQuery.trim();
@@ -3989,6 +3951,11 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         data.loadingAfterFastScroll = false;
 
         MediaPage mediaPage = getMediaPage(TAB_PHOTOVIDEO);
+        if (mediaPage != null) {
+            boolean fastScrollVisible = sharedMediaData[0].fastScrollDataLoaded && !sharedMediaData[0].fastScrollPeriods.isEmpty() && !sharedMediaData[0].hasClientFilter();
+            mediaPage.fastScrollEnabled = fastScrollVisible;
+            updateFastScrollVisibility(mediaPage, true);
+        }
         if (photoVideoAdapter != null) {
             photoVideoAdapter.notifyDataSetChanged();
         }
@@ -4008,18 +3975,27 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                 // fork: 加密会话没有服务端搜索，直接显示空结果
                 data.endReached[0] = true;
                 data.endReached[1] = true;
+                if (searchItem != null) {
+                    searchItem.setShowSearchProgress(false);
+                }
                 if (photoVideoAdapter != null) {
                     photoVideoAdapter.notifyDataSetChanged();
                 }
                 return;
             }
             data.loading = true;
+            if (searchItem != null) {
+                searchItem.setShowSearchProgress(true);
+            }
             profileActivity.getMediaDataController().loadMedia(dialog_id, 100, 0, 0, mediaType, topicId, 0, profileActivity.getClassGuid(), data.requestIndex, null, query);
             return;
         }
 
         // fork: 清空搜索后从本地缓存快速恢复正常媒体列表
         data.loading = true;
+        if (searchItem != null) {
+            searchItem.setShowSearchProgress(false);
+        }
         profileActivity.getMediaDataController().loadMedia(dialog_id, 50, 0, 0, mediaType, topicId, 1, profileActivity.getClassGuid(), data.requestIndex, null, null);
     }
 
@@ -5005,7 +4981,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             return;
         }
         mediaPage.lastCheckScrollTime = currentTime;
-        if (searching && searchWas && mediaPage.selectedType != TAB_SAVED_DIALOGS || mediaPage.selectedType == TAB_GROUPUSERS) {
+        if (searching && searchWas && mediaPage.selectedType != TAB_SAVED_DIALOGS && mediaPage.selectedType != TAB_PHOTOVIDEO || mediaPage.selectedType == TAB_GROUPUSERS) {
             return;
         }
         final int firstVisibleItem = layoutManager.findFirstVisibleItemPosition();
@@ -5014,7 +4990,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         if (mediaPage.selectedType == TAB_PHOTOVIDEO || mediaPage.selectedType == TAB_FILES || mediaPage.selectedType == TAB_VOICE || mediaPage.selectedType == TAB_AUDIO) {
             int type = mediaPage.selectedType;
             totalItemCount = sharedMediaData[type].getStartOffset() + sharedMediaData[type].messages.size();
-            if (sharedMediaData[type].fastScrollDataLoaded && sharedMediaData[type].fastScrollPeriods.size() > 2 && mediaPage.selectedType == 0 && sharedMediaData[type].messages.size() != 0) {
+            if (sharedMediaData[type].fastScrollDataLoaded && sharedMediaData[type].fastScrollPeriods.size() > 2 && mediaPage.selectedType == 0 && sharedMediaData[type].messages.size() != 0 && (type != 0 || !sharedMediaData[0].hasClientFilter())) {
                 int columnsCount = 1;
                 if (type == 0) {
                     columnsCount = mediaColumnsCount[0];
@@ -5220,8 +5196,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         if (isSearchingStories()) {
             return false;
         }
+        if (type == TAB_PHOTOVIDEO) {
+            return !DialogObject.isEncryptedDialog(dialog_id);
+        }
         return (
-            type != TAB_PHOTOVIDEO &&
             !isAnyStoryPageType(type) &&
             type != TAB_VOICE &&
             type != TAB_GIF &&
@@ -5290,12 +5268,6 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         if (searchItem != null) {
             searchItem.setSearchFieldHint(getString(searchTagsList != null && searchTagsList.hasFilters() && getSelectedTab() == TAB_SAVED_DIALOGS ? R.string.SavedTagSearchHint : R.string.Search));
         }
-        // Show/hide floating search bar
-        if (floatingSearchBar != null) {
-            boolean show = getClosestTab() == TAB_PHOTOVIDEO;
-            floatingSearchBar.setVisibility(show ? android.view.View.VISIBLE : android.view.View.GONE);
-            floatingSearchBar.setAlpha(show ? 1f : 0f);
-        }
         checkStoriesTabsPosition();
         checkSimpleMenuItems(true);
     }
@@ -5334,6 +5306,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
     }
 
     public void onDestroy() {
+        cancelPendingMediaSearch();
         observersGroup.removeAllObservers();
 
         if (storiesAdapter != null && storiesAdapter.storiesList != null) {
@@ -6550,6 +6523,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     oldItemCount = 0;
                 }
                 sharedMediaData[type].loading = false;
+                if (type == 0 && searchItem != null) {
+                    searchItem.setShowSearchProgress(false);
+                }
 
                 SparseBooleanArray addedMesages = new SparseBooleanArray();
 
@@ -7562,7 +7538,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             storiesReorder.attachToRecyclerView(null);
         }
         RecyclerView.RecycledViewPool viewPool = null;
-        if (searching && searchWas) {
+        if (searching && searchWas && mediaPages[a].selectedType != TAB_PHOTOVIDEO) {
             if (mediaPages[a].searchViewPool == null) {
                 mediaPages[a].searchViewPool = new RecyclerView.RecycledViewPool();
             }
@@ -7692,6 +7668,12 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             );
 
             if (mediaPages[a].selectedType == TAB_PHOTOVIDEO) {
+                if (searching && searchWas && searchItem != null) {
+                    String text = searchItem.getSearchField().getText().toString().trim();
+                    if (!TextUtils.isEmpty(text) && !TextUtils.equals(text, sharedMediaData[0].searchText)) {
+                        onMediaSearchQueryChanged(text);
+                    }
+                }
                 if (currentAdapter != photoVideoAdapter) {
                     recycleAdapter(currentAdapter);
                     mediaPages[a].listView.setAdapter(photoVideoAdapter);
@@ -7845,7 +7827,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             if (giftsContainer != null && mediaPages[a].selectedType != TAB_GIFTS && giftsContainer.getParent() == mediaPages[a]) {
                 mediaPages[a].removeView(giftsContainer);
             }
-            if (mediaPages[a].selectedType == TAB_PHOTOVIDEO || mediaPages[a].selectedType == TAB_SAVED_DIALOGS || isAnyStoryPageType(mediaPages[a].selectedType)|| mediaPages[a].selectedType == TAB_VOICE || mediaPages[a].selectedType == TAB_GIF || mediaPages[a].selectedType == TAB_COMMON_GROUPS || mediaPages[a].selectedType == TAB_GROUPUSERS && !delegate.canSearchMembers() || mediaPages[a].selectedType == TAB_RECOMMENDED_CHANNELS || mediaPages[a].selectedType == TAB_BOT_PREVIEWS || mediaPages[a].selectedType == TAB_GIFTS) {
+            if ((mediaPages[a].selectedType == TAB_PHOTOVIDEO && DialogObject.isEncryptedDialog(dialog_id)) || mediaPages[a].selectedType == TAB_SAVED_DIALOGS || isAnyStoryPageType(mediaPages[a].selectedType)|| mediaPages[a].selectedType == TAB_VOICE || mediaPages[a].selectedType == TAB_GIF || mediaPages[a].selectedType == TAB_COMMON_GROUPS || mediaPages[a].selectedType == TAB_GROUPUSERS && !delegate.canSearchMembers() || mediaPages[a].selectedType == TAB_RECOMMENDED_CHANNELS || mediaPages[a].selectedType == TAB_BOT_PREVIEWS || mediaPages[a].selectedType == TAB_GIFTS) {
                 if (animated) {
                     searchItemState = 2;
                 } else {
@@ -13687,7 +13669,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
             o.addGap();
         }
 
-        addZoomOptions(o);
+        if (tab != TAB_PHOTOVIDEO) {
+            addZoomOptions(o);
+        }
 
         // fork: 时长筛选与缩略图显示（客户端侧媒体筛选）
         if (tab == TAB_PHOTOVIDEO && !isStories) {
@@ -13710,29 +13694,12 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
                     onClientMediaFilterChanged();
                 });
             }
-            final ActionBarMenuSubItem showSpoilerThumbnails = o.addChecked("始终显示缩略图");
-            if (showSpoilerThumbnails != null) {
-                showSpoilerThumbnails.setChecked(SharedConfig.showMediaSpoilers);
-                showSpoilerThumbnails.setOnClickListener(v -> {
-                    SharedConfig.toggleShowMediaSpoilers();
-                    showSpoilerThumbnails.setChecked(SharedConfig.showMediaSpoilers);
-                    if (!SharedConfig.showMediaSpoilers && sharedMediaData[0] != null) {
-                        for (MessageObject object : sharedMediaData[0].getMessages()) {
-                            object.isMediaSpoilersRevealedInSharedMedia = false;
-                        }
-                    }
-                    if (photoVideoAdapter != null) {
-                        photoVideoAdapter.notifyDataSetChanged();
-                    }
-                });
-            }
         }
 
         if (DialogObject.isEncryptedDialog(dialog_id) || user != null && user.bot) {
             return true;
         }
-        // fork: 搜索状态下禁用按日期跳转，避免跳转结果与搜索词混在一起
-        if (tab != TAB_PHOTOVIDEO || TextUtils.isEmpty(sharedMediaData[0].searchText)) {
+        if (tab != TAB_PHOTOVIDEO) {
             o.add(R.drawable.msg_calendar2, getString(R.string.Calendar), false, true, () -> showMediaCalendar(tab, false));
         }
         if (info != null && !isStoriesView()) {

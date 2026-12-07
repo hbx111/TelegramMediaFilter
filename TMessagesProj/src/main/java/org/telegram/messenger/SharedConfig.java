@@ -622,7 +622,7 @@ public class SharedConfig {
             }
             streamMedia = preferences.getBoolean("streamMedia", true);
             saveStreamMedia = preferences.getBoolean("saveStreamMedia", true);
-            showMediaSpoilers = preferences.getBoolean("showMediaSpoilers", true);
+            showMediaSpoilers = true;
             pauseMusicOnRecord = preferences.getBoolean("pauseMusicOnRecord", true);
             pauseMusicOnMedia = preferences.getBoolean("pauseMusicOnMedia", false);
             // compact mode is still in development: private beta only
